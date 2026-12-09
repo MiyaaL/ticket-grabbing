@@ -1,9 +1,11 @@
-//邮件通知，不配置则不发送邮件提醒
-const myEmailAddr = "878284196@qq.com"
-//是否响铃提醒
-const isRingingBell = true
-//云端邮件通知接口密钥
-const emailSecret = "RVKqlRa2zM6qbL9u"
+// 云端邮件通知接口地址（例如 "http://<你的服务IP或域名>:8080/notice/email"），留空则不发送邮件提醒
+const emailNoticeApiUrl = "";
+// 邮件通知接收地址，留空则不发送邮件提醒
+const myEmailAddr = "";
+// 是否响铃提醒
+const isRingingBell = true;
+// 云端邮件通知接口密钥（需与服务端配置一致），留空则不发送邮件提醒
+const emailSecret = "";
 
 let sendCount = 0; // 已发送邮件的计数器
 const maxSendBeforePause = 2; // 在暂停前最多发送的邮件数
@@ -11,14 +13,31 @@ const pauseDuration = 600000; // 暂停时间，10分钟，用毫秒表示
 
 main()
 
+function isEmailConfigured() {
+    return Boolean(
+        emailNoticeApiUrl && emailNoticeApiUrl.trim() &&
+        myEmailAddr && myEmailAddr.trim().length > 5 &&
+        emailSecret && emailSecret.trim()
+    );
+}
+
 function main() {
 
-    
-    //请求横屏截图
-    requestScreenCapture(true);
+    // 请求竖屏截图（大麦 App 为竖屏界面）
+    if (!requestScreenCapture(false)) {
+        console.error("请求截图权限失败，脚本退出");
+        return;
+    }
+
+    var screenWidth = device.width || 1080;
+    var screenHeight = device.height || 2400;
+    var swipeX = Math.round(screenWidth * 0.5);
+    var swipeStartY = Math.round(screenHeight * 0.25);
+    var swipeEndY = Math.round(screenHeight * 0.6);
+
     while(true){
-        //下拉刷新
-        swipe(500, 500, 500, 1300, 600)
+        // 按屏幕比例下拉刷新，适配不同分辨率设备
+        swipe(swipeX, swipeStartY, swipeX, swipeEndY, 600);
         //稍作等待
         sleep(500)
         //截图
@@ -37,9 +56,11 @@ function main() {
                 //播放提示音
                 ringingBell(0);
             }
-            if(myEmailAddr && myEmailAddr.length > 5){
+            if(isEmailConfigured()){
                 //发送邮件
                 postEmail(myEmailAddr, "大麦余票监控通知！", "当前监控到有票，快冲！")
+            }else{
+                log("邮件通知参数未完整配置，跳过邮件提醒")
             }
         }
         //等待下一个轮询周期
@@ -48,20 +69,24 @@ function main() {
 }
 
 function postEmail(toAddr, subject, content){
+    if(!isEmailConfigured() || !toAddr || !toAddr.trim()){
+        log("邮件通知参数未完整配置，跳过发送邮件")
+        return
+    }
     if(sendCount >= maxSendBeforePause){
         log("已达到发送邮件上限，暂停发送邮件")
         return
     }
     try{
-        let res = http.postJson("http://192.168.1.7:8080/notice/email", {
-            "addr": toAddr,
+        let res = http.postJson(emailNoticeApiUrl.trim(), {
+            "addr": toAddr.trim(),
             "title": subject,
             "content": content
         }, {
             headers: {
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "Authentication": emailSecret
+                "Authentication": emailSecret.trim()
             }
         });
         if(res.statusCode == 200){
@@ -80,7 +105,7 @@ function postEmail(toAddr, subject, content){
             }, pauseDuration);
         }
     }catch(e){
-        console.error("邮件发送失败:", error.message);
+        console.error("邮件发送失败:", e && e.message ? e.message : e);
     }
 }
 
