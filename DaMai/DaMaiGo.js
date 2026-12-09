@@ -115,9 +115,9 @@ const STATE_SKU_CONFIRM = "SKU_CONFIRM";
 const STATE_DETAIL_CTA = "DETAIL_CTA";
 const STATE_IDLE = "IDLE";
 
-// State 0: 支付/收银台关键词（强收银台关键词短文案直接命中；支付宝/微信支付需排除详情页/SKU/订单确认页）
-const STRONG_PAYMENT_KEYWORDS = ["收银台", "确认支付", "立即付款", "确认付款", "等待付款", "选择支付方式"];
-const PAY_METHOD_REGEX = /^\s*(支付宝|微信支付|支付宝支付)(\s*[（(][^）)]{1,8}[）)])?\s*$/;
+// State 0: 支付/收银台关键词（强收银台关键词短文案直接命中；支付宝/微信支付/选择支付方式需排除详情页/SKU/订单确认页）
+const STRONG_PAYMENT_KEYWORDS = ["收银台", "确认支付", "立即付款", "确认付款", "等待付款"];
+const PAY_METHOD_REGEX = /^\s*(支付宝|微信支付|支付宝支付|请?选择支付方式)(\s*[（(][^）)]{1,8}[）)])?\s*$/;
 
 // State 1: 安全验证/滑块人机验证关键词（严禁任何绕过，发现即停并交由人工处理）
 const CAPTCHA_KEYWORDS = [
@@ -125,8 +125,8 @@ const CAPTCHA_KEYWORDS = [
     "人机验证", "请完成验证", "验证一下", "向右滑动", "按住滑块"
 ];
 
-// State 2: 选座购买页面关键词（无法自动选座，发现即停并响铃交由人工选座）
-const SEAT_SELECTION_KEYWORDS = ["选座购买", "请选择座位", "确认选座", "自助选座"];
+// State 2: 选座购买页面关键词（仅匹配显式选座按钮或选座页文案，排除详情页“自助选座”元数据标签）
+const SEAT_SELECTION_KEYWORDS = ["选座购买", "请选择座位", "确认选座"];
 
 // State 3: 大麦拥堵/排队页关键词（仅允许点击刷新/重试，绝对禁止点击报错或返回）
 const CONGESTION_REFRESH_KEYWORDS = ["努力刷新", "再试一次", "重试"];
@@ -145,6 +145,9 @@ const SKU_CONFIRM_LABELS = ["确定", "确认", "确认选票"];
 const SKU_CONFIRM_REGEX = /^\s*(确定|确认|确认选票)(\s*[¥￥(（]*\s*\d+(\.\d+)?\s*[元张份)）]*)?\s*$/;
 const SKU_SHEET_BUY_LABELS = ["立即预订", "立即购买"];
 const SKU_PRICE_MARKERS = ["¥", "￥"];
+const SKU_SESSION_HEADER_REGEX = /^\s*(选择)?场次(\s*[（(]\d+[）)])?\s*$/;
+const SKU_TIER_HEADER_REGEX = /^\s*(选择)?票档(\s*[（(]\d+[）)])?\s*$/;
+const SKU_QUANTITY_HEADER_REGEX = /^\s*(购买)?数量\s*$/;
 
 // State 6: 演出详情页开抢 CTA 关键词
 const DETAIL_CTA_LABELS = ["立即预订", "立即购买", "立即购票", "特惠购票", "立即抢购"];
@@ -785,12 +788,11 @@ function executeOrderSubmit(submitBtn, fallbackPoint) {
     return "fallback_coord";
 }
 
-function hasShortExternalLabel(keyword, maxLen) {
-    var limit = maxLen > 0 ? maxLen : 8;
-    var nodes = findExternalNodes(textContains(keyword)).concat(findExternalNodes(descContains(keyword)));
+function hasSkuHeaderRegex(regex) {
+    var nodes = findExternalNodes(textMatches(regex)).concat(findExternalNodes(descMatches(regex)));
     for (var i = 0; i < nodes.length; i++) {
         var label = getNodeLabel(nodes[i]);
-        if (label && label.length <= limit) {
+        if (label && label.indexOf("预选") === -1) {
             return true;
         }
     }
@@ -802,9 +804,9 @@ function detectSkuConfirmState() {
     var minY = Math.round(screen.h * 0.50);
 
     var hasPrice = findMatchedKeyword(SKU_PRICE_MARKERS, false) !== null;
-    var hasSession = hasShortExternalLabel("场次", 8);
-    var hasTier = hasShortExternalLabel("票档", 8);
-    var hasQuantity = hasShortExternalLabel("购买数量", 8) || hasShortExternalLabel("数量", 6);
+    var hasSession = hasSkuHeaderRegex(SKU_SESSION_HEADER_REGEX);
+    var hasTier = hasSkuHeaderRegex(SKU_TIER_HEADER_REGEX);
+    var hasQuantity = hasSkuHeaderRegex(SKU_QUANTITY_HEADER_REGEX);
     var hasSkuHeader = hasSession || hasTier || hasQuantity;
     var hasSkuContext = hasPrice || hasSkuHeader;
 
@@ -827,8 +829,10 @@ function detectSkuConfirmState() {
         return { node: regexBest, label: getNodeLabel(regexBest) };
     }
 
-    // 2. 兼容部分大麦版本 SKU 底部直接显示「立即预订 / 立即购买」（需同时出现短标题场次/票档/数量与价格，与详情页区分）
-    if (hasSkuHeader && (hasPrice || (hasSession && hasTier))) {
+    var onDetailOrPreOpen = hasDetailChrome() || hasPreOpenMarkers();
+
+    // 2. 兼容部分大麦版本 SKU 底部直接显示「立即预订 / 立即购买」（排除详情页与预售等待态）
+    if (!onDetailOrPreOpen && hasSkuHeader && (hasPrice || (hasSession && hasTier))) {
         for (var j = 0; j < SKU_SHEET_BUY_LABELS.length; j++) {
             var buyLabel = SKU_SHEET_BUY_LABELS[j];
             var buyBtn = findBestExternalNode(text(buyLabel), minY) || findBestExternalNode(desc(buyLabel), minY);
@@ -838,8 +842,8 @@ function detectSkuConfirmState() {
         }
     }
 
-    // 3. 明确处于 SKU 选择弹窗（同时出现短标题“场次”和“票档”且未显示售罄），但按钮控件不可读时允许走比例兜底
-    if (hasSession && hasTier && findMatchedKeyword(SOLD_OUT_KEYWORDS, false) === null) {
+    // 3. 明确处于 SKU 选择弹窗（同时出现标准“场次”与“票档”标题、排除详情页/预选等待态与售罄），按钮控件不可读时走比例兜底
+    if (hasSession && hasTier && !onDetailOrPreOpen && findMatchedKeyword(SOLD_OUT_KEYWORDS, false, 16) === null) {
         return { node: null, label: "SKU确认(兜底)" };
     }
 
