@@ -111,17 +111,15 @@ const CAPTCHA_KEYWORDS = [
     "请完成验证"
 ];
 
-// 结账 / 支付 / 选座页面关键词（用户接管或已进入下单流程时暂停下拉刷新，避免干扰操作）
+// 结账 / 支付 / 选座页面强特征关键词（仅匹配明确下单/收银/选座文案，排除详情页常见的“实名观演人/支付宝/微信支付”等说明与活动文案）
 const CHECKOUT_OR_PAYMENT_KEYWORDS = [
     "收银台",
-    "微信支付",
-    "支付宝",
     "确认支付",
     "立即付款",
+    "选择支付方式",
     "提交订单",
     "立即提交",
     "确认订单",
-    "实名观演人",
     "确认选座",
     "请选择座位"
 ];
@@ -130,6 +128,10 @@ const CHECKOUT_OR_PAYMENT_KEYWORDS = [
 const BOTTOM_REGION_START_RATIO = 0.75;
 // 按钮文案最大合理长度（过滤长段落说明文案）
 const MAX_CTA_LABEL_LENGTH = 36;
+// 结账/支付/选座控件文案最大长度上限（避免演出详情页长段购票须知误触发暂停）
+const MAX_CHECKOUT_LABEL_LENGTH = 24;
+// SKU 弹窗标识文案最大长度上限
+const MAX_SKU_LABEL_LENGTH = 12;
 // 下拉刷新后等待页面重新渲染的时长（毫秒）
 const POST_SWIPE_SETTLE_MS = 900;
 // 底部右侧主购票按钮比例兜底坐标（仅在 autoTapOnAvailable=true 且 OCR-only 无控件节点时使用）
@@ -416,6 +418,17 @@ function evaluateCtaTexts(texts) {
     return emptyResult;
 }
 
+function isCheckoutOrPaymentLabel(rawLabel) {
+    var label = normalizeLabel(rawLabel);
+    if (!label || label.length > MAX_CHECKOUT_LABEL_LENGTH) {
+        return "";
+    }
+    if (findFirstKeyword(label, NEGATIVE_CONTEXT_KEYWORDS)) {
+        return "";
+    }
+    return findFirstKeyword(label, CHECKOUT_OR_PAYMENT_KEYWORDS);
+}
+
 function shouldTriggerAlert(lastAlertAt, nowMs, cooldownMs) {
     var cd = (typeof cooldownMs === "number" && cooldownMs >= 0) ? cooldownMs : 0;
     if (!lastAlertAt || lastAlertAt <= 0) {
@@ -643,6 +656,37 @@ function hasExternalMatch(selector) {
     return findExternalNode(selector) != null;
 }
 
+function findShortExternalNode(selector, maxLen, excludeNegativeContext) {
+    var limit = (typeof maxLen === "number" && maxLen > 0) ? maxLen : MAX_CHECKOUT_LABEL_LENGTH;
+    try {
+        var nodes = selector.find();
+        if (!nodes) {
+            return null;
+        }
+        for (var i = 0; i < nodes.length; i++) {
+            var node = nodes[i];
+            if (!node || !isExternalNode(node)) {
+                continue;
+            }
+            var label = getNodeLabel(node);
+            if (!label || label.length > limit) {
+                continue;
+            }
+            if (excludeNegativeContext && findFirstKeyword(label, NEGATIVE_CONTEXT_KEYWORDS)) {
+                continue;
+            }
+            return node;
+        }
+    } catch (e) {
+        // 忽略界面切换瞬间产生的节点失效异常
+    }
+    return null;
+}
+
+function hasShortExternalMatch(selector, maxLen, excludeNegativeContext) {
+    return findShortExternalNode(selector, maxLen, excludeNegativeContext) != null;
+}
+
 function detectCaptchaKeyword() {
     for (var i = 0; i < CAPTCHA_KEYWORDS.length; i++) {
         var kw = CAPTCHA_KEYWORDS[i];
@@ -659,17 +703,25 @@ function isExternalPaymentApp() {
 }
 
 function isSkuSheetVisible() {
-    if (hasExternalMatch(textContains("购买数量")) || hasExternalMatch(descContains("购买数量"))) {
+    var hasConfirmBtn = hasShortExternalMatch(text("确定"), MAX_CHECKOUT_LABEL_LENGTH, false) ||
+        hasShortExternalMatch(desc("确定"), MAX_CHECKOUT_LABEL_LENGTH, false) ||
+        hasShortExternalMatch(text("确认"), MAX_CHECKOUT_LABEL_LENGTH, false) ||
+        hasShortExternalMatch(desc("确认"), MAX_CHECKOUT_LABEL_LENGTH, false);
+    if (!hasConfirmBtn) {
+        return false;
+    }
+    var hasQuantity = hasShortExternalMatch(text("购买数量"), MAX_SKU_LABEL_LENGTH, true) ||
+        hasShortExternalMatch(desc("购买数量"), MAX_SKU_LABEL_LENGTH, true) ||
+        hasShortExternalMatch(textContains("购买数量"), MAX_SKU_LABEL_LENGTH, true) ||
+        hasShortExternalMatch(descContains("购买数量"), MAX_SKU_LABEL_LENGTH, true);
+    if (hasQuantity) {
         return true;
     }
-    var hasTier = hasExternalMatch(textContains("票档")) || hasExternalMatch(descContains("票档"));
-    if (hasTier) {
-        if (hasExternalMatch(text("确定")) || hasExternalMatch(desc("确定")) ||
-            hasExternalMatch(text("确认")) || hasExternalMatch(desc("确认"))) {
-            return true;
-        }
-    }
-    return false;
+    var hasTier = hasShortExternalMatch(text("票档"), MAX_SKU_LABEL_LENGTH, true) ||
+        hasShortExternalMatch(desc("票档"), MAX_SKU_LABEL_LENGTH, true) ||
+        hasShortExternalMatch(textContains("票档"), MAX_SKU_LABEL_LENGTH, true) ||
+        hasShortExternalMatch(descContains("票档"), MAX_SKU_LABEL_LENGTH, true);
+    return hasTier;
 }
 
 function detectCheckoutOrPaymentState() {
@@ -678,8 +730,15 @@ function detectCheckoutOrPaymentState() {
     }
     for (var i = 0; i < CHECKOUT_OR_PAYMENT_KEYWORDS.length; i++) {
         var kw = CHECKOUT_OR_PAYMENT_KEYWORDS[i];
-        if (hasExternalMatch(textContains(kw)) || hasExternalMatch(descContains(kw))) {
-            return kw;
+        var selectors = [textContains(kw), descContains(kw)];
+        for (var s = 0; s < selectors.length; s++) {
+            var node = findShortExternalNode(selectors[s], MAX_CHECKOUT_LABEL_LENGTH, true);
+            if (node) {
+                var matched = isCheckoutOrPaymentLabel(getNodeLabel(node));
+                if (matched) {
+                    return matched;
+                }
+            }
         }
     }
     if (isSkuSheetVisible()) {
