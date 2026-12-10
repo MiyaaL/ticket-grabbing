@@ -98,7 +98,11 @@ const CONGESTION_PACE_MS = 140;
 const CONGESTION_JITTER_MS = 50;
 const MAX_STATE_STEPS = 400;
 const MAX_PAY_ATTEMPTS = 120;
-const MAX_IDLE_POLLS = 2500; // 约 30~40 秒，兼顾切回票星球及开抢瞬间渲染等待
+// 基于真实墙钟毫秒计时（不再用易漂移的轮询次数）：
+// - 明确位于票星球未开抢倒计时页（看到「抢票准备/开售时间」）时最长持续等待 10 分钟，绝不提前退出
+// - 停留在非票星球或空白过渡页时最长等待 60 秒
+const PRE_OPEN_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const IDLE_TIMEOUT_MS = 60 * 1000;
 const CAPTCHA_WAIT_TIMEOUT_MS = 60000;
 const CAPTCHA_POLL_MS = 250;
 const MAX_CAPTCHA_ROUNDS = 3;
@@ -1042,6 +1046,9 @@ function runBookingStateMachine(fallbackPoints) {
     var attemptedViewerKeys = {};
     var lastDumpedStage = "";
     var lastWasPreOpen = false;
+    var idleStartedAt = 0;
+    var preOpenStartedAt = 0;
+    var lastIdleLogAt = 0;
     var cachedScreen = getScreenSize();
 
     while (isRunning && stateSteps < MAX_STATE_STEPS) {
@@ -1050,19 +1057,27 @@ function runBookingStateMachine(fallbackPoints) {
             var fastCta = probeBottomDetailCtaFast(cachedScreen);
             if (fastCta === "still_preopen") {
                 consecutiveIdlePolls++;
-                if (consecutiveIdlePolls % 200 === 0) {
-                    console.log("极速监听开抢翻转中...（已轮询 " + consecutiveIdlePolls + " 次）");
+                var nowPre = Date.now();
+                if (!preOpenStartedAt) {
+                    preOpenStartedAt = nowPre;
                 }
-                if (consecutiveIdlePolls >= MAX_IDLE_POLLS) {
-                    console.warn("连续等待开抢翻转达到上限，已安全停止！");
-                    return "idle_timeout";
+                if (nowPre - lastIdleLogAt >= 10000) {
+                    lastIdleLogAt = nowPre;
+                    var waitedSec = Math.floor((nowPre - preOpenStartedAt) / 1000);
+                    console.log("极速监听开抢翻转中...（已持续等待 " + waitedSec + " 秒，按钮一翻转立即点击）");
+                }
+                if (nowPre - preOpenStartedAt >= PRE_OPEN_WAIT_TIMEOUT_MS) {
+                    console.warn("在未开抢页等待超过 " + Math.round(PRE_OPEN_WAIT_TIMEOUT_MS / 60000) + " 分钟仍未开售，已安全停止！");
+                    return "preopen_wait_timeout";
                 }
                 sleep(WAIT_POLL_MS);
                 continue;
             }
-            if (fastCta && fastCta.node) {
+            if (fastCta && fastCta !== "sku_opened" && fastCta.node) {
                 lastWasPreOpen = false;
                 consecutiveIdlePolls = 0;
+                idleStartedAt = 0;
+                preOpenStartedAt = 0;
                 sessionSelected = false;
                 tierSelected = false;
                 currentTierLabel = "";
@@ -1080,11 +1095,16 @@ function runBookingStateMachine(fallbackPoints) {
                 sleep(paceWithJitter(ACTION_PACE_MS, ACTION_PACE_JITTER_MS));
                 continue;
             }
+            // fastCta === "sku_opened"（票档准备页已翻转为「下一步」）或页面切换：立刻交由完整状态机执行
             lastWasPreOpen = false;
         }
 
         var snapshot = capturePxqSnapshot(cachedScreen);
         var detected = detectCurrentState(snapshot);
+        if (detected.state !== STATE_IDLE) {
+            idleStartedAt = 0;
+            preOpenStartedAt = 0;
+        }
 
         // ---------- State 0: 支付/收银台（最高优先级，立即停手响铃）----------
         if (detected.state === STATE_PAYMENT) {
@@ -1395,25 +1415,47 @@ function runBookingStateMachine(fallbackPoints) {
 
         // ---------- State 7: 未开抢等待态 / 切换过渡态 ----------
         consecutiveIdlePolls++;
-        if (detected.pkg === PXQ_PACKAGE_NAME && detected.isPreOpen) {
+        var nowIdle = Date.now();
+        if (detected.isPreOpen) {
             lastWasPreOpen = true;
+            idleStartedAt = 0;
+            if (!preOpenStartedAt) {
+                preOpenStartedAt = nowIdle;
+            }
+            if (consecutiveIdlePolls === 1 || (nowIdle - lastIdleLogAt >= 10000)) {
+                lastIdleLogAt = nowIdle;
+                var preSec = Math.floor((nowIdle - preOpenStartedAt) / 1000);
+                var onPrepareSku = findFirstMatchingNode(snapshot, SKU_TIER_HEADERS, true) !== null;
+                console.log("当前位于票星球未开抢页面（按钮：" + (detected.preOpenLabel || "抢票准备") +
+                    "），极速等待开抢翻转中...（已等待 " + preSec + " 秒）" +
+                    (onPrepareSku ? " [提示：开抢前也可退回一步停在演出详情页]" : ""));
+            }
+            if (nowIdle - preOpenStartedAt >= PRE_OPEN_WAIT_TIMEOUT_MS) {
+                console.warn("在未开抢页等待超过 " + Math.round(PRE_OPEN_WAIT_TIMEOUT_MS / 60000) + " 分钟仍未开售，已安全停止！");
+                return "preopen_wait_timeout";
+            }
+            sleep(WAIT_POLL_MS);
+            continue;
         }
-        if (consecutiveIdlePolls === 1 || consecutiveIdlePolls % 100 === 0) {
-            if (detected.pkg !== PXQ_PACKAGE_NAME) {
+
+        if (!idleStartedAt) {
+            idleStartedAt = nowIdle;
+        }
+        if (consecutiveIdlePolls === 1 || (nowIdle - lastIdleLogAt >= 5000)) {
+            lastIdleLogAt = nowIdle;
+            var idleSec = Math.floor((nowIdle - idleStartedAt) / 1000);
+            if (!snapshot.hasPxqNodes && detected.pkg !== PXQ_PACKAGE_NAME) {
                 console.log("等待切回票星球前台... 当前包名：" + (detected.pkg || "未知") +
-                    "（已轮询 " + consecutiveIdlePolls + "/" + MAX_IDLE_POLLS + "）");
-            } else if (detected.isPreOpen) {
-                console.log("等待票星球底部按钮从「" + (detected.preOpenLabel || "抢票准备") +
-                    "」翻转为可购状态...（已轮询 " + consecutiveIdlePolls + " 次）");
+                    "（已等待 " + idleSec + "/" + Math.round(IDLE_TIMEOUT_MS / 1000) + " 秒）");
             } else if (detected.isSoldOut) {
-                console.log("当前页面显示售罄/缺货状态，观察中...（已轮询 " + consecutiveIdlePolls + "/" + MAX_IDLE_POLLS + "）");
+                console.log("当前页面显示售罄/缺货状态，持续观察中...（已等待 " + idleSec + "/" + Math.round(IDLE_TIMEOUT_MS / 1000) + " 秒）");
             } else {
-                console.log("等待页面渲染切换...（已轮询 " + consecutiveIdlePolls + "/" + MAX_IDLE_POLLS + "）");
+                console.log("等待票星球页面渲染或进入目标演出页...（已等待 " + idleSec + "/" + Math.round(IDLE_TIMEOUT_MS / 1000) + " 秒）");
             }
         }
 
-        if (consecutiveIdlePolls >= MAX_IDLE_POLLS) {
-            console.warn("连续等待/无匹配达到上限(" + MAX_IDLE_POLLS + " 次)，已安全停止，请检查手机页面！");
+        if (nowIdle - idleStartedAt >= IDLE_TIMEOUT_MS) {
+            console.warn("连续等待/无匹配已达 " + Math.round(IDLE_TIMEOUT_MS / 1000) + " 秒，已安全停止，请检查手机当前页面！");
             return "idle_timeout";
         }
         sleep(WAIT_POLL_MS);
@@ -1449,19 +1491,19 @@ function waitUntilFast(predicateFn, maxMs, stepMs) {
 
 /**
  * 开抢倒计时末尾极速底部探针：仅扫描屏幕底部 22% 区域（~8 节点，约 3ms/轮）
+ * 不依赖 vivo 上容易滞后的 currentPackage()，直接以底部节点真实包名 com.piaoyou.piaoxingqiu 为准！
  * 返回：
- *   - { node, label } : 捕获到底部已翻转为「立即预订/立即购买/立即购票」
+ *   - { node, label } : 详情页底部已翻转为「立即预订/立即购买/立即购票」
+ *   - "sku_opened"    : 票档准备页底部已翻转为「下一步/确定」，立刻交由完整状态机选档提交
  *   - "still_preopen" : 仍处于「抢票准备/倒计时」未开抢态
- *   - null            : 页面已切换或离开票星球，交回完整状态机判定
+ *   - null            : 已离开票星球或页面切换，交回完整状态机判定
  */
 function probeBottomDetailCtaFast(screen) {
-    var pkg = getCurrentPackageSafe();
-    if (pkg !== PXQ_PACKAGE_NAME) {
-        return null;
-    }
     var sc = screen || getScreenSize();
     var minY = Math.round(sc.h * 0.78);
+    var sawPxqNode = false;
     var sawPreOpen = false;
+    var sawSkuNext = false;
     var bestCta = null;
     try {
         var nodes = boundsInside(0, minY, sc.w, sc.h).find();
@@ -1470,9 +1512,19 @@ function probeBottomDetailCtaFast(screen) {
         }
         for (var i = 0; i < nodes.length; i++) {
             var n = nodes[i];
-            if (!n || !isExternalNodeFast(n)) {
+            if (!n) {
                 continue;
             }
+            var nPkg = "";
+            try {
+                nPkg = String(n.packageName() || "");
+            } catch (pe) {
+                nPkg = "";
+            }
+            if (nPkg !== PXQ_PACKAGE_NAME) {
+                continue;
+            }
+            sawPxqNode = true;
             var lb = getNodeLabel(n);
             if (!lb || lb.length > 24) {
                 continue;
@@ -1490,6 +1542,12 @@ function probeBottomDetailCtaFast(screen) {
                 bestCta = { node: n, label: lb };
                 continue;
             }
+            for (var s = 0; s < SKU_NEXT_LABELS.length; s++) {
+                if (lb === SKU_NEXT_LABELS[s]) {
+                    sawSkuNext = true;
+                    break;
+                }
+            }
             if (!sawPreOpen) {
                 for (var p = 0; p < PRE_OPEN_BUTTON_LABELS.length; p++) {
                     if (lb === PRE_OPEN_BUTTON_LABELS[p]) {
@@ -1502,25 +1560,44 @@ function probeBottomDetailCtaFast(screen) {
     } catch (e) {
         return null;
     }
+    if (!sawPxqNode) {
+        return null;
+    }
     if (bestCta) {
         return bestCta;
+    }
+    if (sawSkuNext) {
+        return "sku_opened";
     }
     return sawPreOpen ? "still_preopen" : null;
 }
 
 /**
  * 单次拉取当前屏幕上票星球节点快照（跳过无用的 className IPC、优先读 Flutter desc、复用屏幕尺寸缓存）
+ * 若屏幕中已存在 com.piaoyou.piaoxingqiu 节点，直接将有效包名修正为 PXQ_PACKAGE_NAME，避免 vivo 手势栏/悬浮窗导致误报「等待切回票星球前台」
  */
 function capturePxqSnapshot(screenOpt) {
     var pkg = getCurrentPackageSafe();
     var screen = screenOpt || getScreenSize();
     var items = [];
+    var hasPxqNodes = false;
     try {
         var rawNodes = boundsInside(0, 0, screen.w, screen.h).find();
         if (rawNodes) {
             for (var i = 0; i < rawNodes.length; i++) {
                 var n = rawNodes[i];
-                if (!n || !isExternalNodeFast(n)) {
+                if (!n) {
+                    continue;
+                }
+                var nPkg = "";
+                try {
+                    nPkg = String(n.packageName() || "");
+                } catch (pe) {
+                    nPkg = "";
+                }
+                if (nPkg === PXQ_PACKAGE_NAME) {
+                    hasPxqNodes = true;
+                } else if (!isExternalPackageName(nPkg)) {
                     continue;
                 }
                 var lb = getNodeLabel(n);
@@ -1552,8 +1629,11 @@ function capturePxqSnapshot(screenOpt) {
     } catch (e) {
         // 界面切换瞬间安全返回空快照
     }
+    var effectivePkg = (hasPxqNodes && !isExternalPaymentPackage(pkg)) ? PXQ_PACKAGE_NAME : pkg;
     return {
-        pkg: pkg,
+        pkg: effectivePkg,
+        rawPkg: pkg,
+        hasPxqNodes: hasPxqNodes,
         screen: screen,
         items: items
     };
@@ -2537,26 +2617,29 @@ function waitUntilStart(startTimestamp, initialOffset) {
 
 // ==================== 通用工具、响铃与清理 ====================
 
+function isExternalPackageName(pkg) {
+    if (!pkg) {
+        return true;
+    }
+    if (pkg === PXQ_PACKAGE_NAME) {
+        return true;
+    }
+    if (OWN_PACKAGE_NAME && pkg === OWN_PACKAGE_NAME) {
+        return false;
+    }
+    var lowerPkg = String(pkg).toLowerCase();
+    if (lowerPkg.indexOf("autojs") !== -1 || lowerPkg.indexOf("autoxjs") !== -1) {
+        return false;
+    }
+    return true;
+}
+
 function isExternalNodeFast(node) {
     if (!node) {
         return false;
     }
     try {
-        var pkg = node.packageName();
-        if (!pkg) {
-            return true;
-        }
-        if (pkg === PXQ_PACKAGE_NAME) {
-            return true;
-        }
-        if (OWN_PACKAGE_NAME && pkg === OWN_PACKAGE_NAME) {
-            return false;
-        }
-        var lowerPkg = String(pkg).toLowerCase();
-        if (lowerPkg.indexOf("autojs") !== -1 || lowerPkg.indexOf("autoxjs") !== -1) {
-            return false;
-        }
-        return true;
+        return isExternalPackageName(node.packageName());
     } catch (e) {
         return false;
     }
