@@ -256,9 +256,9 @@ function main() {
             var startTimestamp = parsedTimestamp - advanceMs;
             console.log("目标开抢时间(UTC+8)：" + convertToTime(parsedTimestamp));
             console.log("实际触发时间(提前 " + advanceMs + "ms)：" + convertToTime(startTimestamp));
-            console.log("倒计时等待中，请立即切回票星球目标演出详情页保持亮屏...");
+            console.log("倒计时等待中，请立即切回票星球目标演出详情页保持亮屏（脚本会实时校验并播报当前页面是否就绪）...");
 
-            timeOffset = waitUntilStart(startTimestamp, timeOffset);
+            timeOffset = waitUntilStart(startTimestamp, timeOffset, runtimeCfg.eventTitle || "");
             if (!isRunning) {
                 return;
             }
@@ -2573,33 +2573,234 @@ function fetchNetworkTimestampMs() {
     return null;
 }
 
-function waitUntilStart(startTimestamp, initialOffset) {
+function extractPageTitleFromSnapshot(snapshot) {
+    if (!snapshot || !snapshot.items || snapshot.items.length === 0) {
+        return "";
+    }
+    var maxY = Math.round(((snapshot.screen && snapshot.screen.h) ? snapshot.screen.h : DEFAULT_SCREEN_H) * 0.25);
+    var fallbackTitle = "";
+    for (var i = 0; i < snapshot.items.length; i++) {
+        var it = snapshot.items[i];
+        if (it.clickable || it.cy > maxY || !it.label) {
+            continue;
+        }
+        var lb = String(it.label).trim();
+        if (lb.length < 6 || lb.length > 64) {
+            continue;
+        }
+        if (lb.indexOf("|") !== -1 || PRE_OPEN_TIME_REGEX.test(lb)) {
+            continue;
+        }
+        if (lb.indexOf("【") !== -1) {
+            return lb;
+        }
+        if (!fallbackTitle) {
+            fallbackTitle = lb;
+        }
+    }
+    return fallbackTitle;
+}
+
+function titlesRoughlyMatch(actualTitle, expectedTitle) {
+    if (!actualTitle || !expectedTitle) {
+        return true;
+    }
+    var a = String(actualTitle).replace(/\s+/g, "");
+    var b = String(expectedTitle).replace(/\s+/g, "");
+    if (!a || !b) {
+        return true;
+    }
+    return a.indexOf(b) !== -1 || b.indexOf(a) !== -1;
+}
+
+/**
+ * 倒计时待机期间低频页面就绪度检查（纯函数，不执行任何点击）：
+ * 明确告知用户当前是否已切回票星球、停在详情页/票档准备页是否合法、以及演出标题是否与配置一致
+ */
+function inspectStandbyPageReadiness(snapshot, expectedEventTitle) {
+    if (!snapshot || (!snapshot.hasPxqNodes && snapshot.pkg !== PXQ_PACKAGE_NAME)) {
+        var curPkg = (snapshot && snapshot.pkg) ? snapshot.pkg : "未知";
+        return {
+            code: "NOT_PXQ",
+            ready: false,
+            title: "",
+            shortText: "⏳ 未切回票星球(" + curPkg + ")",
+            detailText: "【⏳ 待切回】当前未检测到票星球前台（" + curPkg + "），请通过多任务切回票星球目标演出页！"
+        };
+    }
+
+    var detected = detectCurrentState(snapshot);
+    var pageTitle = extractPageTitleFromSnapshot(snapshot);
+    var titleMismatch = !titlesRoughlyMatch(pageTitle, expectedEventTitle);
+
+    if (detected.state === STATE_IDLE && detected.isPreOpen) {
+        var isPrepareSku = findFirstMatchingNode(snapshot, SKU_TIER_HEADERS, true) !== null;
+        var pageKind = isPrepareSku ? "票档准备页" : "演出详情页";
+        var btnText = detected.preOpenLabel || "抢票准备";
+        if (titleMismatch) {
+            return {
+                code: "PREOPEN_TITLE_MISMATCH",
+                ready: false,
+                title: pageTitle,
+                shortText: "⚠️ 演出不一致(" + pageKind + ")",
+                detailText: "【⚠️ 演出页不一致】当前页为「" + pageTitle + "」，但已选目标是「" + expectedEventTitle + "」，请确认是否停错演出！"
+            };
+        }
+        return {
+            code: isPrepareSku ? "READY_PREOPEN_SKU" : "READY_PREOPEN_DETAIL",
+            ready: true,
+            title: pageTitle,
+            shortText: "✅ 票星球" + pageKind + "(待开抢·" + btnText + ")",
+            detailText: "【✅ 页面已就绪】票星球「" + pageKind + "（待开抢）」| 按钮：" + btnText +
+                (pageTitle ? (" | 演出：" + pageTitle) : "") +
+                (isPrepareSku ? "（停在此页也可开抢，也可点左上角返回停在详情页）" : "")
+        };
+    }
+
+    if (detected.state === STATE_DETAIL_CTA) {
+        if (titleMismatch) {
+            return {
+                code: "DETAIL_TITLE_MISMATCH",
+                ready: false,
+                title: pageTitle,
+                shortText: "⚠️ 在售演出不一致",
+                detailText: "【⚠️ 演出页不一致】当前在售页为「" + pageTitle + "」，与配置目标「" + expectedEventTitle + "」不同，请确认！"
+            };
+        }
+        return {
+            code: "READY_DETAIL_ONSALE",
+            ready: true,
+            title: pageTitle,
+            shortText: "✅ 票星球详情页(已开售·" + detected.label + ")",
+            detailText: "【✅ 页面已就绪】票星球「演出详情页（已开售）」| 按钮：" + detected.label +
+                (pageTitle ? (" | 演出：" + pageTitle) : "") + "，到点将立即开抢！"
+        };
+    }
+
+    if (detected.state === STATE_SKU_SELECT) {
+        if (titleMismatch) {
+            return {
+                code: "SKU_TITLE_MISMATCH",
+                ready: false,
+                title: pageTitle,
+                shortText: "⚠️ 票档页演出不一致",
+                detailText: "【⚠️ 演出页不一致】当前票档页为「" + pageTitle + "」，与配置目标「" + expectedEventTitle + "」不同，请确认！"
+            };
+        }
+        return {
+            code: "READY_SKU_ONSALE",
+            ready: true,
+            title: pageTitle,
+            shortText: "✅ 票星球票档页(已开售·" + detected.label + ")",
+            detailText: "【✅ 页面已就绪】票星球「场次/票档页（已开售）」| 按钮：" + detected.label +
+                (pageTitle ? (" | 演出：" + pageTitle) : "") + "，到点将直接选档提交！"
+        };
+    }
+
+    if (detected.state === STATE_ORDER_CONFIRM) {
+        return {
+            code: "READY_ORDER",
+            ready: true,
+            title: pageTitle,
+            shortText: "✅ 票星球确认订单页",
+            detailText: "【✅ 页面状态】当前位于票星球「确认订单页」，到点将自动核验观演人并继续！"
+        };
+    }
+
+    if (detected.state === STATE_IDLE && detected.isSoldOut) {
+        return {
+            code: "SOLD_OUT",
+            ready: false,
+            title: pageTitle,
+            shortText: "⚠️ 当前页显示售罄/缺货",
+            detailText: "【⚠️ 页面提醒】当前页面显示「售罄/缺货」，请确认是否停对了目标演出或开售场次！"
+        };
+    }
+
+    return {
+        code: "WRONG_PXQ_PAGE",
+        ready: false,
+        title: pageTitle,
+        shortText: "⚠️ 在票星球但未进目标演出页",
+        detailText: "【⚠️ 页面不对】当前在票星球，但未检测到「抢票准备/开售倒计时/立即购买」按钮，请进入目标演出详情页！"
+    };
+}
+
+function waitUntilStart(startTimestamp, initialOffset, expectedEventTitle) {
     var timeOffset = initialOffset;
     var initialRemaining = startTimestamp - (Date.now() + timeOffset);
     // 提前到开抢前 15 秒做二次精校（留足 13 秒安全余量，且带 1.8 秒硬超时，绝对不会卡死错过开抢！）
     var resynced = initialRemaining <= 18000;
     var lastLogAt = 0;
+    var lastCheckAt = 0;
+    var lastWakeRefreshAt = Date.now();
+    var lastStandby = null;
+    var lastStandbyCode = "";
+    var cachedScreen = getScreenSize();
+
+    // 若距离开抢 > 3 秒，启动倒计时时先做一次即时页面校验，让用户立刻知道当前页面是否正确
+    if (initialRemaining > 3000) {
+        lastStandby = inspectStandbyPageReadiness(capturePxqSnapshot(cachedScreen), expectedEventTitle);
+        lastStandbyCode = lastStandby.code;
+        lastCheckAt = Date.now();
+        console.log(lastStandby.detailText);
+    }
 
     while (isRunning) {
         var remaining = startTimestamp - (Date.now() + timeOffset);
         if (remaining <= 0) {
             break;
         }
+        var nowMs = Date.now();
+
+        // 长倒计时每 15 分钟续期一次防息屏，避免提前超过 30 分钟启动后中途锁屏
+        if (remaining > 60000 && (nowMs - lastWakeRefreshAt >= 15 * 60 * 1000)) {
+            lastWakeRefreshAt = nowMs;
+            keepScreenAwakeSafe(30 * 60 * 1000);
+        }
+
         if (!resynced && remaining <= 15000) {
             resynced = true;
             timeOffset = syncServerTimeOffset(1, timeOffset);
+            // 二次精校后做最后一次页面就绪确认，此后最后 ~14 秒不再查询 UI 保证零抖动精准触发
+            lastStandby = inspectStandbyPageReadiness(capturePxqSnapshot(cachedScreen), expectedEventTitle);
+            lastStandbyCode = lastStandby.code;
+            console.log("最后 15 秒冲刺准备！当前页面：" + lastStandby.shortText);
+            if (!lastStandby.ready) {
+                console.warn(lastStandby.detailText);
+            }
             continue;
         }
-        if (remaining > 60000) {
-            if (Date.now() - lastLogAt >= 30000) {
-                lastLogAt = Date.now();
-                console.log("距离开抢还剩约 " + Math.ceil(remaining / 1000) + " 秒...");
+
+        // 仅在距离开抢 > 18 秒时低频巡检当前页面（未就绪每 2 秒，已就绪每 5 秒），状态一变立即播报
+        if (remaining > 18000) {
+            var checkInterval = (lastStandby && lastStandby.ready) ? 5000 : 2000;
+            if (nowMs - lastCheckAt >= checkInterval) {
+                lastCheckAt = nowMs;
+                lastStandby = inspectStandbyPageReadiness(capturePxqSnapshot(cachedScreen), expectedEventTitle);
+                if (lastStandby.code !== lastStandbyCode) {
+                    lastStandbyCode = lastStandby.code;
+                    if (lastStandby.ready) {
+                        console.log(lastStandby.detailText);
+                    } else {
+                        console.warn(lastStandby.detailText);
+                    }
+                }
             }
-            sleep(5000);
+        }
+
+        if (remaining > 60000) {
+            if (nowMs - lastLogAt >= 30000) {
+                lastLogAt = nowMs;
+                console.log("距离开抢还剩约 " + Math.ceil(remaining / 1000) + " 秒... | 页面：" +
+                    (lastStandby ? lastStandby.shortText : "待检测"));
+            }
+            sleep(2000);
         } else if (remaining > 18000) {
-            if (Date.now() - lastLogAt >= 10000) {
-                lastLogAt = Date.now();
-                console.log("距离开抢还剩约 " + Math.ceil(remaining / 1000) + " 秒...");
+            if (nowMs - lastLogAt >= 10000) {
+                lastLogAt = nowMs;
+                console.log("距离开抢还剩约 " + Math.ceil(remaining / 1000) + " 秒... | 页面：" +
+                    (lastStandby ? lastStandby.shortText : "待检测"));
             }
             sleep(1000);
         } else if (remaining > 2000) {
