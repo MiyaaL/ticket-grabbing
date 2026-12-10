@@ -19,14 +19,15 @@
 
 // ==================== 用户配置区 ====================
 
-// 启动时是否自动拉起大麦 App
-const autoLaunchApp = true;
+// 启动时是否自动拉起大麦 App：
+// false（默认，推荐）= 避免 app.launchApp("大麦") 触发大麦开屏广告并把已打开的演出详情页重置回首页；请运行后通过多任务切回大麦详情页
+const autoLaunchApp = false;
 
 // 是否开启底部 25% 裁剪 OCR 兜底：
-// false（默认，推荐）= 无障碍优先，不申请 Android 15 MediaProjection 截图权限
-// true               = 仅当无障碍在底部区域未识别到任何购票/缺货按钮时，才裁剪底部 25% 做中文 OCR
-//                      （开启后请在 Android 15 授权弹窗中选择「整个屏幕」）
-const enableOcrFallback = false;
+// true（默认，大麦 v9.0+ 必需）= 实机验证大麦 9.0.40 将详情页底部按钮封装在 SafeTextView 内并对无障碍树隐藏文字，
+//                              开启后在无障碍读不到按钮文案时自动裁剪底部 25% 做中文 OCR（约 75ms/次，授权弹窗请务必选「整个屏幕」）
+// false                       = 仅使用无障碍树（仅适用于未隐藏底部文案的旧版大麦）
+const enableOcrFallback = true;
 
 // 检测到有票时是否自动点击一次底部购票按钮：
 // false（默认，风险最低）= 纯只读监控告警（响铃 + 震动 + 可选 Webhook/邮件）
@@ -81,9 +82,17 @@ const SOLD_OUT_KEYWORDS = [
     "即将开抢",
     "预约抢票",
     "已预约",
+    "已添加日历",
     "已下架",
     "已结束"
 ];
+const PRE_OPEN_SELL_TIME_REGEX = /^\s*\d{1,2}月\d{1,2}日[\s\d:：]*开抢\s*$/;
+const DAMAI_PACKAGE_NAME = "cn.damai";
+const DAMAI_DETAIL_BUY_CONTAINER_ID = "trade_project_detail_purchase_status_bar_container_fl";
+const DAMAI_COUNTDOWN_LAYOUT_ID = "id_new_project_normal_count_down_layout";
+const DAMAI_COUNTDOWN_SELL_TIME_ID = "id_project_count_sell_time";
+const DAMAI_SKU_BUY_BTN_ID = "btn_buy_view";
+const DAMAI_ORDER_TITLE_ID = "order_activity_title";
 
 // 正文说明/否定语境关键词（用于过滤购票须知、攻略等非按钮文案）
 const NEGATIVE_CONTEXT_KEYWORDS = [
@@ -119,6 +128,7 @@ const CHECKOUT_OR_PAYMENT_KEYWORDS = [
     "选择支付方式",
     "提交订单",
     "立即提交",
+    "确认购买",
     "确认订单",
     "确认选座",
     "请选择座位"
@@ -134,9 +144,9 @@ const MAX_CHECKOUT_LABEL_LENGTH = 24;
 const MAX_SKU_LABEL_LENGTH = 12;
 // 下拉刷新后等待页面重新渲染的时长（毫秒）
 const POST_SWIPE_SETTLE_MS = 900;
-// 底部右侧主购票按钮比例兜底坐标（仅在 autoTapOnAvailable=true 且 OCR-only 无控件节点时使用）
-const FALLBACK_CTA_X_RATIO = 0.72;
-const FALLBACK_CTA_Y_RATIO = 0.935;
+// 底部右侧主购票按钮比例兜底坐标（vivo X200 Pro + 大麦 v9.0.40 实机校准）
+const FALLBACK_CTA_X_RATIO = 0.633;
+const FALLBACK_CTA_Y_RATIO = 0.938;
 const TAP_JITTER_PX = 4;
 
 var OWN_PACKAGE_NAME = "";
@@ -183,20 +193,38 @@ main();
 
 function main() {
     var screen = getScreenSize();
+    dockConsoleTopLeft(screen);
     console.log("启动大麦回流余票监控 | 分辨率: " + screen.width + "x" + screen.height +
         " | OCR兜底: " + enableOcrFallback +
         " | 自动点入: " + autoTapOnAvailable +
         " | 调试模式: " + isDebug);
-    console.log("提示：vivo X200 Pro / OriginOS 5 请将悬浮控制台缩小停靠在屏幕左上角，避免遮挡底部按钮区域。");
-    console.log("请确保手机停留在目标演出的大麦详情页...");
+    console.log("提示：vivo X200 Pro / OriginOS 5-6 已尝试自动停靠控制台至左上角，请勿遮挡大麦底部按钮区域。");
+    console.log("请通过多任务切回目标演出的大麦详情页（离开大麦前台时会自动暂停下拉刷新）...");
 
     if (enableOcrFallback) {
         initScreenCaptureOnce();
     }
 
     var pollRound = 0;
+    var lastForegroundPaused = false;
     try {
         while (isRunning) {
+            // 0. 前台守卫：当前不在大麦 App（例如在 AutoX.js、桌面或锁屏）时暂停检测与下拉刷新，防止误刷其他应用
+            var curPkg = getCurrentPackageSafe();
+            if (curPkg && curPkg !== DAMAI_PACKAGE_NAME) {
+                if (!lastForegroundPaused) {
+                    lastForegroundPaused = true;
+                    console.log("当前位于「" + curPkg + "」而非大麦前台，暂停监控与下拉刷新，等待切回大麦详情页...");
+                }
+                sleepInterruptible(1000);
+                continue;
+            }
+            if (lastForegroundPaused) {
+                lastForegroundPaused = false;
+                console.log("已切回大麦前台，恢复余票监控...");
+                sleepInterruptible(500);
+            }
+
             pollRound++;
 
             // 1. 优先检查全屏安全验证 / 滑块弹窗：命中即刻停刷并提醒人工处理
@@ -245,7 +273,11 @@ function main() {
                 break;
             }
 
-            // 5. 刷新前再次复核验证码与结账态，确认安全后再按屏幕比例下拉刷新
+            // 5. 刷新前再次复核前台应用、验证码与结账态，确认安全后再按屏幕比例下拉刷新
+            var preSwipePkg = getCurrentPackageSafe();
+            if (preSwipePkg && preSwipePkg !== DAMAI_PACKAGE_NAME) {
+                continue;
+            }
             var preSwipeCaptcha = detectCaptchaKeyword();
             if (preSwipeCaptcha) {
                 handleCaptchaPause(preSwipeCaptcha);
@@ -368,6 +400,9 @@ function evaluateCtaTexts(texts) {
         }
 
         var soldKw = findFirstKeyword(label, SOLD_OUT_KEYWORDS);
+        if (!soldKw && PRE_OPEN_SELL_TIME_REGEX.test(label)) {
+            soldKw = label;
+        }
         if (soldKw) {
             if (!soldOutKeyword) {
                 soldOutKeyword = soldKw;
@@ -568,6 +603,19 @@ function getScreenSize() {
     return { width: w, height: h };
 }
 
+function dockConsoleTopLeft(screen) {
+    try {
+        if (typeof console.setSize === "function" && typeof console.setPosition === "function") {
+            var sw = screen && screen.width > 0 ? screen.width : 1260;
+            var sh = screen && screen.height > 0 ? screen.height : 2800;
+            console.setSize(Math.round(sw * 0.56), Math.round(sh * 0.22));
+            console.setPosition(0, Math.round(sh * 0.04));
+        }
+    } catch (e) {
+        // 忽略不支持动态调整尺寸/位置的 AutoX.js 版本
+    }
+}
+
 function getCurrentPackageSafe() {
     try {
         var pkg = currentPackage();
@@ -702,8 +750,41 @@ function isExternalPaymentApp() {
     return pkg === "com.tencent.mm" || pkg === "com.eg.android.AlipayGphone";
 }
 
+function findVisibleExternalByIdEndsWith(idSuffix, minHeight) {
+    if (!idSuffix) {
+        return null;
+    }
+    var minH = (typeof minHeight === "number" && minHeight > 0) ? minHeight : 4;
+    var screen = getScreenSize();
+    try {
+        var nodes = idEndsWith(idSuffix).find();
+        if (!nodes) {
+            return null;
+        }
+        for (var i = 0; i < nodes.length; i++) {
+            var node = nodes[i];
+            if (!node || !isExternalNode(node)) {
+                continue;
+            }
+            var rect = node.bounds();
+            if (!rect || rect.width() <= 4 || rect.height() < minH) {
+                continue;
+            }
+            var cx = rect.centerX();
+            var cy = rect.centerY();
+            if (cx >= 0 && cx <= screen.width && cy >= 0 && cy <= screen.height) {
+                return node;
+            }
+        }
+    } catch (e) {
+        // 忽略界面切换瞬间异常
+    }
+    return null;
+}
+
 function isSkuSheetVisible() {
-    var hasConfirmBtn = hasShortExternalMatch(text("确定"), MAX_CHECKOUT_LABEL_LENGTH, false) ||
+    var hasConfirmBtn = findVisibleExternalByIdEndsWith(DAMAI_SKU_BUY_BTN_ID, 20) !== null ||
+        hasShortExternalMatch(text("确定"), MAX_CHECKOUT_LABEL_LENGTH, false) ||
         hasShortExternalMatch(desc("确定"), MAX_CHECKOUT_LABEL_LENGTH, false) ||
         hasShortExternalMatch(text("确认"), MAX_CHECKOUT_LABEL_LENGTH, false) ||
         hasShortExternalMatch(desc("确认"), MAX_CHECKOUT_LABEL_LENGTH, false);
@@ -727,6 +808,9 @@ function isSkuSheetVisible() {
 function detectCheckoutOrPaymentState() {
     if (isExternalPaymentApp()) {
         return "外部支付应用(" + getCurrentPackageSafe() + ")";
+    }
+    if (findVisibleExternalByIdEndsWith(DAMAI_ORDER_TITLE_ID, 10) !== null) {
+        return "确认购买页";
     }
     for (var i = 0; i < CHECKOUT_OR_PAYMENT_KEYWORDS.length; i++) {
         var kw = CHECKOUT_OR_PAYMENT_KEYWORDS[i];
@@ -842,6 +926,24 @@ function makeDetectResult(source, evalRes, matchedNode) {
 }
 
 function detectViaAccessibility(screen) {
+    // 大麦 v9.0.40 倒计时未开抢态：优先通过真实倒计时容器识别，避免误判
+    var sellTimeNode = findVisibleExternalByIdEndsWith(DAMAI_COUNTDOWN_SELL_TIME_ID, 8);
+    var countdownLayout = findVisibleExternalByIdEndsWith(DAMAI_COUNTDOWN_LAYOUT_ID, 20);
+    if (sellTimeNode || countdownLayout) {
+        var cdLabel = sellTimeNode ? getNodeLabel(sellTimeNode) : "未开抢倒计时";
+        if (isDebug) {
+            console.log("[调试][无障碍倒计时容器] 命中未开抢态：" + cdLabel);
+        }
+        return makeDetectResult("accessibility", {
+            state: "sold_out",
+            available: false,
+            matchedKeyword: "",
+            matchedText: cdLabel,
+            soldOutKeyword: cdLabel || "未开抢倒计时",
+            captchaKeyword: ""
+        }, null);
+    }
+
     var combinedKeywords = SOLD_OUT_KEYWORDS.concat(BUY_CTA_KEYWORDS);
     var entries = collectBottomKeywordNodes(combinedKeywords, screen);
     var texts = [];
@@ -861,6 +963,10 @@ function detectViaAccessibility(screen) {
             " -> 状态: " + evalRes.state +
             (evalRes.matchedKeyword ? (" | 命中可购: " + evalRes.matchedKeyword) : "") +
             (evalRes.soldOutKeyword ? (" | 命中缺货/等待: " + evalRes.soldOutKeyword) : ""));
+        if (evalRes.state === "none" && !enableOcrFallback &&
+            findVisibleExternalByIdEndsWith(DAMAI_DETAIL_BUY_CONTAINER_ID, 20) !== null) {
+            console.warn("[提示] 检测到大麦 9.0+ SafeView 底部按钮容器但无障碍树无文案，如需监控余票请开启 enableOcrFallback = true（授权「整个屏幕」）！");
+        }
     }
 
     return makeDetectResult("accessibility", evalRes, matchedNode);
@@ -939,9 +1045,9 @@ function detectViaBottomOcr() {
         console.error("底部裁剪 OCR 识别异常：" + formatError(e));
         return makeDetectResult("ocr", null, null);
     } finally {
-        // 严格回收裁剪图与原始截图，避免长时监控发生 Bitmap 内存泄漏
+        // 仅回收 images.clip() 新创建的裁剪图；绝不能回收 captureScreen() 返回的 img，
+        // 因为 AutoX.js v6 内部复用该缓存帧，手动 recycle 会导致画面无变化时后续轮次抛出 "image has been recycled"
         safeRecycleImage(cropped);
-        safeRecycleImage(img);
     }
 }
 
@@ -1052,11 +1158,19 @@ function tapAvailableCta(detectResult) {
             return true;
         }
     }
+    // 大麦 v9.0.40 适配：优先读取底部主按钮容器的实时 bounds 中心点
+    var containerNode = findVisibleExternalByIdEndsWith(DAMAI_DETAIL_BUY_CONTAINER_ID, 20);
+    if (containerNode && clickWidgetSafe(containerNode)) {
+        return true;
+    }
     // 仅在 OCR-only 或节点瞬间失效时，点击一次按比例计算的底部主按钮区域
     var screen = getScreenSize();
     var tx = clamp(Math.round(screen.width * FALLBACK_CTA_X_RATIO) + randomInt(-TAP_JITTER_PX, TAP_JITTER_PX), 1, screen.width - 1);
     var ty = clamp(Math.round(screen.height * FALLBACK_CTA_Y_RATIO) + randomInt(-TAP_JITTER_PX, TAP_JITTER_PX), 1, screen.height - 1);
     try {
+        if (typeof press === "function") {
+            return press(tx, ty, randomInt(35, 65));
+        }
         return click(tx, ty);
     } catch (e) {
         console.warn("底部 CTA 比例坐标点击失败：" + formatError(e));

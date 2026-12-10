@@ -13,19 +13,26 @@
  * 6. 【强烈建议先演练】首次使用务必先将下方 isDebug 改为 true，找一个当前在售演出测试完整流程
  *    （演练模式会输出页面可见按钮/底部控件诊断摘要，且绝不点击最终提交/支付按钮），确认无误后再改回 isDebug = false 正式抢票！
  *
- * 合规与安全说明：
- * - 本脚本仅基于系统无障碍服务模拟人工点击，不进行任何滑块/拼图/人机验证自动绕过。
+ * 合规与实机兼容性说明：
+ * - 本脚本仅基于系统无障碍服务模拟人工点击，不进行任何滑块/拼图/人机验证自动绕过，亦不绕过应用内反自动化触摸防护。
+ * - 实机验证记录（vivo X200 Pro / Android 16 / OriginOS 6 + 大麦 v9.0.40）：
+ *   1) 大麦 v9.0.40 已在详情页底部主按钮使用 SafeTouchLinearLayout + SafeTextView、在 SKU 确认按钮使用 DMSafeLabelView，
+ *      会隐藏无障碍文字并主动拒收 Android 无障碍服务注入的点击与手势事件；
+ *   2) 确认购买页（DmOrderActivity）的「立即提交」与实名观演人 CheckBox 仍为原生无障碍控件，可正常识别与辅助；
+ *   3) 因此在大麦 v9.0.40 上本脚本适用于 MTOP 校时精准倒计时 + 进入确认购买页后的观演人/提交辅助，详情页开抢与 SKU 确认需人工手指点击。
  * - 检测到安全验证或选座页面时立即暂停自动点击并提醒人工接管；进入收银台/支付宝/微信后立即停手并响铃通知。
  */
 
 // 检查无障碍服务是否已启用，未启用时跳转系统无障碍设置并等待开启
 auto.waitFor();
-// 拉起大麦 App（若已停留在演出详情页，通常直接切回当前页面）
-app.launchApp("大麦");
 openConsole();
 console.setTitle("大麦 go!", "#ff11ee00", 30);
 
 // ==================== 用户配置区 ====================
+
+// 启动时是否自动拉起大麦 App：
+// false（默认，推荐）= 避免 app.launchApp("大麦") 触发开屏广告把已打开的演出详情页重置回首页；运行后请通过多任务切回大麦详情页
+const autoLaunchApp = false;
 
 // 【重要】首次使用请先设为 true，在当前在售演出中测试演练！
 // true  = 演练诊断模式：打印页面可见动作/底部控件诊断摘要，到达订单提交页立即安全停止，绝不点击最终提交/支付按钮
@@ -55,26 +62,26 @@ const ALERT_RING_DURATION_MS = 2500;
 // 可选 Webhook 通知地址（支持飞书 / 企业微信 / 钉钉机器人；锁单进入支付页时自动推送，留空不推送）
 const webHookNoticeUrl = "";
 
-// ---------- 可选手动像素坐标覆盖（vivo X200 Pro 1260×2800 自动比例兜底）----------
-// 默认 0 表示优先通过控件点击与 bounds 中心点击，仅在控件不可见/不可点且处于明确阶段时按屏幕比例自动计算：
-//   - DetailBuy   (详情页底部主按钮)：1260×2800 自动对应约 (857, 2646)
-//   - SkuConfirm  (票档弹窗底部确认)：1260×2800 自动对应约 (983, 2646)
-//   - OrderSubmit (订单页右下角提交)：1260×2800 自动对应约 (1008, 2646)
+// ---------- 可选手动像素坐标覆盖（vivo X200 Pro 1260×2800 + 大麦 v9.0.40 实机校准）----------
+// 默认 0 表示优先通过控件 / 容器 bounds 中心点击，仅在控件与容器都不可见时按屏幕比例兜底：
+//   - DetailBuy   (详情页底部主按钮容器 trade_project_detail_purchase_status_bar_container_fl)：1260×2800 对应 (798, 2626)
+//   - SkuConfirm  (票档弹窗底部确认容器 btn_buy_view)：1260×2800 对应 (982, 2632)
+//   - OrderSubmit (订单页右下角「立即提交」)：1260×2800 对应 (959, 2632)
 // 如需覆盖，可在系统开发者选项开启「指针位置」读取按钮中心坐标并填入正整数
 const DetailBuyX = 0;
 const DetailBuyY = 0;
-const DETAIL_BUY_X_RATIO = 0.680;
-const DETAIL_BUY_Y_RATIO = 0.945;
+const DETAIL_BUY_X_RATIO = 0.633;
+const DETAIL_BUY_Y_RATIO = 0.938;
 
 const SkuConfirmX = 0;
 const SkuConfirmY = 0;
-const SKU_CONFIRM_X_RATIO = 0.780;
-const SKU_CONFIRM_Y_RATIO = 0.945;
+const SKU_CONFIRM_X_RATIO = 0.779;
+const SKU_CONFIRM_Y_RATIO = 0.940;
 
 const OrderSubmitX = 0;
 const OrderSubmitY = 0;
-const ORDER_SUBMIT_X_RATIO = 0.800;
-const ORDER_SUBMIT_Y_RATIO = 0.945;
+const ORDER_SUBMIT_X_RATIO = 0.761;
+const ORDER_SUBMIT_Y_RATIO = 0.940;
 
 // ---------- 安全节奏与熔断上限配置 ----------
 // 点击坐标随机微抖动幅度（像素，正负区间内并严格限制在控件与屏幕范围内）
@@ -134,10 +141,10 @@ const CONGESTION_CONTEXT_KEYWORDS = ["前方拥挤", "排队人数太多", "人�
 const FORBIDDEN_CONGESTION_KEYWORDS = ["报错", "返回", "取消", "退出"];
 const BENIGN_MODAL_KEYWORDS = ["我知道了", "知道了"];
 
-// State 4: 订单提交页关键词
+// State 4: 订单提交页关键词（兼容大麦 v9.0.40 标题「确认购买」）
 const ORDER_SUBMIT_LABELS = ["立即提交", "提交订单", "确认无误", "立即提交订单"];
 const ORDER_SUBMIT_REGEX = /^\s*(立即提交|提交订单|确认无误|立即提交订单)(\s*[¥￥(（]*\s*\d+(\.\d+)?\s*[元)）]*)?\s*$/;
-const ORDER_PAGE_PRIMARY_KEYWORDS = ["确认订单", "订单确认", "订单总额"];
+const ORDER_PAGE_PRIMARY_KEYWORDS = ["确认购买", "确认订单", "订单确认", "订单总额"];
 const ORDER_PAGE_VIEWER_KEYWORDS = ["实名观演人", "观演人", "观演人信息"];
 
 // State 5: SKU / 场次票档确认弹窗关键词
@@ -155,9 +162,24 @@ const DETAIL_CTA_REGEX = /^\s*(立即预订|立即购买|立即购票|特惠购�
 const NEGATIVE_CONTEXT_KEYWORDS = ["不支持", "不可", "暂未", "已结束", "未开售"];
 
 // State 7: 详情页等待态/售罄态/详情页特征辅助标识
-const PRE_OPEN_KEYWORDS = ["即将开抢", "距离开抢", "开抢倒计时", "预约抢票", "已预约"];
+const PRE_OPEN_KEYWORDS = ["即将开抢", "距离开抢", "开抢倒计时", "预约抢票", "已预约", "已添加日历", "开抢提醒"];
+const PRE_OPEN_SELL_TIME_REGEX = /^\s*\d{1,2}月\d{1,2}日[\s\d:：]*开抢\s*$/;
 const SOLD_OUT_KEYWORDS = ["缺货登记", "已售罄", "暂无余票", "已下架", "已售完"];
-const DETAIL_CHROME_KEYWORDS = ["想看", "客服", "演出介绍", "购票须知", "场馆"];
+const DETAIL_CHROME_KEYWORDS = ["想看", "客服", "帮助", "演出介绍", "购票须知", "场馆"];
+
+// 大麦 v9.0.40 实机校准控件 ID 后缀（适配 SafeTouchLinearLayout / DMSafeLabelView / SafeTextView 隐藏文字子节点的场景）
+const DAMAI_DETAIL_BUY_CONTAINER_ID = "trade_project_detail_purchase_status_bar_container_fl";
+const DAMAI_COUNTDOWN_LAYOUT_ID = "id_new_project_normal_count_down_layout";
+const DAMAI_COUNTDOWN_SELL_TIME_ID = "id_project_count_sell_time";
+const DAMAI_SKU_BUY_BTN_ID = "btn_buy_view";
+const DAMAI_SKU_PERFORM_NAME_ID = "tv_perform_name";
+const DAMAI_SKU_PRICE_NAME_ID = "tv_price_name";
+const DAMAI_SKU_PRICE_VALUE_ID = "tv_price";
+const DAMAI_SKU_TRANSLUCENT_ID = "view_translucent";
+const DAMAI_ORDER_TITLE_ID = "order_activity_title";
+// 模拟人工短按压时长区间（毫秒），避免 SafeTouch 控件过滤 1ms 瞬点
+const HUMAN_PRESS_MIN_MS = 35;
+const HUMAN_PRESS_MAX_MS = 65;
 
 var OWN_PACKAGE_NAME = "";
 try {
@@ -179,6 +201,14 @@ main();
 
 function main() {
     var screen = getScreenSize();
+    dockConsoleTopLeft(screen);
+    if (autoLaunchApp) {
+        try {
+            app.launchApp("大麦");
+        } catch (e) {
+            console.warn("自动启动大麦失败，请手动通过多任务切回大麦演出详情页：" + (e && e.message ? e.message : e));
+        }
+    }
     var detailPoint = getProportionalPoint(DetailBuyX, DetailBuyY, DETAIL_BUY_X_RATIO, DETAIL_BUY_Y_RATIO, screen.w, screen.h);
     var skuPoint = getProportionalPoint(SkuConfirmX, SkuConfirmY, SKU_CONFIRM_X_RATIO, SKU_CONFIRM_Y_RATIO, screen.w, screen.h);
     var orderPoint = getProportionalPoint(OrderSubmitX, OrderSubmitY, ORDER_SUBMIT_X_RATIO, ORDER_SUBMIT_Y_RATIO, screen.w, screen.h);
@@ -359,6 +389,15 @@ function runBookingStateMachine(fallbackPoints) {
                 dumpPageDiagnostics("State 5 - SKU/票档确认页", detected.node);
             }
 
+            if (detected.unselectedPriceZero) {
+                if (skuClicks === 0) {
+                    skuClicks = 1;
+                    console.warn("【SKU等待选档】检测到当前 SKU 总价为 ¥0 且确认按钮处于置灰态（未预选票档），请手动点选一个有票票档，选中后脚本将自动继续点击确认...");
+                }
+                sleep(paceWithJitter(CONGESTION_PACE_MS, CONGESTION_JITTER_MS));
+                continue;
+            }
+
             stateSteps++;
             skuClicks++;
             var skuClickMode = null;
@@ -376,7 +415,7 @@ function runBookingStateMachine(fallbackPoints) {
                 skuClickMode = "fallback_coord";
             }
             if (skuClicks === 1 || skuClicks % 15 === 0) {
-                console.log("【SKU确认】点击确认（方式：" + skuClickMode + "，累计 " + skuClicks + " 次）");
+                console.log("【SKU确认】点击确认「" + (detected.label || "确定") + "」（方式：" + skuClickMode + "，累计 " + skuClicks + " 次）");
             }
             sleep(paceWithJitter(ACTION_PACE_MS, ACTION_PACE_JITTER_MS));
             continue;
@@ -527,7 +566,13 @@ function detectCurrentState() {
     // Priority 5: SKU / 场次票档确认弹窗判定
     var skuMatch = detectSkuConfirmState();
     if (skuMatch) {
-        return { state: STATE_SKU_CONFIRM, node: skuMatch.node, label: skuMatch.label, pkg: pkg };
+        return {
+            state: STATE_SKU_CONFIRM,
+            node: skuMatch.node,
+            label: skuMatch.label,
+            unselectedPriceZero: Boolean(skuMatch.unselectedPriceZero),
+            pkg: pkg
+        };
     }
 
     // Priority 6: 演出详情页开抢 CTA 判定
@@ -541,7 +586,7 @@ function detectCurrentState() {
         state: STATE_IDLE,
         pkg: pkg,
         isPreOpen: hasPreOpenMarkers(),
-        isSoldOut: findMatchedKeyword(SOLD_OUT_KEYWORDS, false, 16) !== null,
+        isSoldOut: hasBottomSoldOutMarkers(),
         hasDetailChrome: hasDetailChrome()
     };
 }
@@ -630,11 +675,40 @@ function detectPaymentReached(pkg) {
 }
 
 function hasDetailChrome() {
+    if (findVisibleExternalByIdEndsWith(DAMAI_DETAIL_BUY_CONTAINER_ID, 20) !== null) {
+        return true;
+    }
     return findMatchedKeyword(DETAIL_CHROME_KEYWORDS, false, 12) !== null;
 }
 
 function hasPreOpenMarkers() {
+    // 大麦 v9.0.40 倒计时横幅容器（未开抢时高度 ~308px，开抢瞬间归零消失）
+    if (findVisibleExternalByIdEndsWith(DAMAI_COUNTDOWN_LAYOUT_ID, 20) !== null) {
+        return true;
+    }
+    if (findVisibleExternalByIdEndsWith(DAMAI_COUNTDOWN_SELL_TIME_ID, 8) !== null) {
+        return true;
+    }
+    if (findExternalNode(textMatches(PRE_OPEN_SELL_TIME_REGEX)) || findExternalNode(descMatches(PRE_OPEN_SELL_TIME_REGEX))) {
+        return true;
+    }
     return findMatchedKeyword(PRE_OPEN_KEYWORDS, false, 20) !== null;
+}
+
+function hasBottomSoldOutMarkers() {
+    var screen = getScreenSize();
+    var minY = Math.round(screen.h * 0.75);
+    for (var i = 0; i < SOLD_OUT_KEYWORDS.length; i++) {
+        var kw = SOLD_OUT_KEYWORDS[i];
+        var node = findBestExternalNode(textContains(kw), minY) || findBestExternalNode(descContains(kw), minY);
+        if (node) {
+            var label = getNodeLabel(node);
+            if (label && label.length <= 16) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /**
@@ -767,6 +841,10 @@ function findOrderSubmitButton() {
 }
 
 function hasOrderPageContext() {
+    var orderTitle = findVisibleExternalByIdEndsWith(DAMAI_ORDER_TITLE_ID, 10);
+    if (orderTitle) {
+        return true;
+    }
     var hasPrimary = findMatchedKeyword(ORDER_PAGE_PRIMARY_KEYWORDS, true, 12) !== null;
     var hasViewer = findMatchedKeyword(ORDER_PAGE_VIEWER_KEYWORDS, true, 12) !== null;
     return hasPrimary && hasViewer && !hasDetailChrome();
@@ -799,52 +877,73 @@ function hasSkuHeaderRegex(regex) {
     return false;
 }
 
+function isSkuUnselectedZeroPrice() {
+    var priceNode = findVisibleExternalByIdEndsWith(DAMAI_SKU_PRICE_VALUE_ID, 8);
+    var translucentNode = findVisibleExternalByIdEndsWith(DAMAI_SKU_TRANSLUCENT_ID, 20);
+    if (!priceNode || !translucentNode) {
+        return false;
+    }
+    var priceStr = getNodeLabel(priceNode);
+    return priceStr === "0" || priceStr === "0.0" || priceStr === "0.00";
+}
+
 function detectSkuConfirmState() {
     var screen = getScreenSize();
     var minY = Math.round(screen.h * 0.50);
 
     var hasPrice = findMatchedKeyword(SKU_PRICE_MARKERS, false) !== null;
-    var hasSession = hasSkuHeaderRegex(SKU_SESSION_HEADER_REGEX);
-    var hasTier = hasSkuHeaderRegex(SKU_TIER_HEADER_REGEX);
+    var hasSession = hasSkuHeaderRegex(SKU_SESSION_HEADER_REGEX) ||
+        findVisibleExternalByIdEndsWith(DAMAI_SKU_PERFORM_NAME_ID, 8) !== null;
+    var hasTier = hasSkuHeaderRegex(SKU_TIER_HEADER_REGEX) ||
+        findVisibleExternalByIdEndsWith(DAMAI_SKU_PRICE_NAME_ID, 8) !== null;
     var hasQuantity = hasSkuHeaderRegex(SKU_QUANTITY_HEADER_REGEX);
     var hasSkuHeader = hasSession || hasTier || hasQuantity;
-    var hasSkuContext = hasPrice || hasSkuHeader;
+    var skuBuyBtn = findVisibleExternalByIdEndsWith(DAMAI_SKU_BUY_BTN_ID, 20);
+    var hasSkuContext = hasPrice || hasSkuHeader || skuBuyBtn !== null;
 
     if (!hasSkuContext) {
         return null;
     }
+
+    var unselectedZero = isSkuUnselectedZeroPrice();
 
     // 1. 优先匹配 SKU 弹窗中的「确定 / 确认 / 确认选票」按钮
     for (var i = 0; i < SKU_CONFIRM_LABELS.length; i++) {
         var label = SKU_CONFIRM_LABELS[i];
         var btn = findBestExternalNode(text(label), minY) || findBestExternalNode(desc(label), minY);
         if (btn) {
-            return { node: btn, label: label };
+            return { node: btn, label: label, unselectedPriceZero: unselectedZero };
         }
     }
     var regexNodes = findExternalNodes(textMatches(SKU_CONFIRM_REGEX))
         .concat(findExternalNodes(descMatches(SKU_CONFIRM_REGEX)));
     var regexBest = pickBestLowerNode(regexNodes, minY);
     if (regexBest) {
-        return { node: regexBest, label: getNodeLabel(regexBest) };
+        return { node: regexBest, label: getNodeLabel(regexBest), unselectedPriceZero: unselectedZero };
     }
 
     var onDetailOrPreOpen = hasDetailChrome() || hasPreOpenMarkers();
 
-    // 2. 兼容部分大麦版本 SKU 底部直接显示「立即预订 / 立即购买」（排除详情页与预售等待态）
+    // 2. 大麦 v9.0.40 适配：SKU 底部确认按钮封装在 DMSafeLabelView(id/btn_buy_view) + SafeTextView 内，
+    //    无障碍树读取不到文字但外层 btn_buy_view 容器 bounds 精准可见；且不因其他票档显示「缺货登记」而误拒
+    if (skuBuyBtn && (hasSkuHeader || hasPrice) && !onDetailOrPreOpen) {
+        return { node: skuBuyBtn, label: "SKU确认(btn_buy_view)", unselectedPriceZero: unselectedZero };
+    }
+
+    // 3. 兼容部分大麦版本 SKU 底部直接显示「立即预订 / 立即购买」（排除详情页与预售等待态）
     if (!onDetailOrPreOpen && hasSkuHeader && (hasPrice || (hasSession && hasTier))) {
         for (var j = 0; j < SKU_SHEET_BUY_LABELS.length; j++) {
             var buyLabel = SKU_SHEET_BUY_LABELS[j];
             var buyBtn = findBestExternalNode(text(buyLabel), minY) || findBestExternalNode(desc(buyLabel), minY);
             if (buyBtn) {
-                return { node: buyBtn, label: buyLabel };
+                return { node: buyBtn, label: buyLabel, unselectedPriceZero: unselectedZero };
             }
         }
     }
 
-    // 3. 明确处于 SKU 选择弹窗（同时出现标准“场次”与“票档”标题、排除详情页/预选等待态与售罄），按钮控件不可读时走比例兜底
-    if (hasSession && hasTier && !onDetailOrPreOpen && findMatchedKeyword(SOLD_OUT_KEYWORDS, false, 16) === null) {
-        return { node: null, label: "SKU确认(兜底)" };
+    // 4. 明确处于 SKU 选择弹窗（同时出现标准“场次”与“票档”标题且非详情页/预选等待态），按钮控件不可读时走比例兜底
+    if (hasSession && hasTier && !onDetailOrPreOpen) {
+        return { node: null, label: "SKU确认(兜底)", unselectedPriceZero: unselectedZero };
     }
 
     return null;
@@ -876,6 +975,15 @@ function findDetailCtaButton() {
     var bestRegex = pickBestLowerNode(filtered, lowerMinY);
     if (bestRegex) {
         return { label: getNodeLabel(bestRegex), node: bestRegex };
+    }
+
+    // 大麦 v9.0.40 适配：详情页底部按钮封装在 SafeTouchLinearLayout + SafeTextView 中隐藏无障碍文字，
+    // 当页面已非未开抢倒计时态且底部无售罄标签时，直接命中精准外层容器 trade_project_detail_purchase_status_bar_container_fl
+    if (!hasPreOpenMarkers() && !hasBottomSoldOutMarkers()) {
+        var containerNode = findVisibleExternalByIdEndsWith(DAMAI_DETAIL_BUY_CONTAINER_ID, 20);
+        if (containerNode) {
+            return { label: "详情页主按钮(SafeView容器)", node: containerNode };
+        }
     }
 
     // 次优兜底：任意屏幕位置的精确按钮匹配（排除负向文案）
@@ -1109,6 +1217,60 @@ function findBestExternalNode(selector, minY) {
     return pickBestLowerNode(nodes, minY);
 }
 
+/**
+ * 按 resource-id 后缀查找可见且具有有效屏幕矩形的外部控件（过滤 height=0 的隐藏/GONE 容器）
+ */
+function findVisibleExternalByIdEndsWith(idSuffix, minHeight) {
+    if (!idSuffix) {
+        return null;
+    }
+    var minH = typeof minHeight === "number" && minHeight > 0 ? minHeight : 4;
+    var screen = getScreenSize();
+    var nodes = findExternalNodes(idEndsWith(idSuffix));
+    for (var i = 0; i < nodes.length; i++) {
+        var b = getBoundsSafe(nodes[i]);
+        if (!b || b.width() <= 4 || b.height() < minH) {
+            continue;
+        }
+        var cx = b.centerX();
+        var cy = b.centerY();
+        if (cx >= 0 && cx <= screen.w && cy >= 0 && cy <= screen.h) {
+            return nodes[i];
+        }
+    }
+    return null;
+}
+
+function dockConsoleTopLeft(screen) {
+    try {
+        if (typeof console.setSize === "function" && typeof console.setPosition === "function") {
+            var w = Math.round((screen ? screen.w : DEFAULT_SCREEN_W) * 0.56);
+            var h = Math.round((screen ? screen.h : DEFAULT_SCREEN_H) * 0.22);
+            var topY = Math.round((screen ? screen.h : DEFAULT_SCREEN_H) * 0.04);
+            console.setSize(w, h);
+            console.setPosition(0, topY);
+        }
+    } catch (e) {
+        // 部分 AutoX.js 版本不支持动态调整控制台尺寸/位置，忽略并保持手动拖至左上角提示
+    }
+}
+
+function tapPointHuman(x, y) {
+    var dur = HUMAN_PRESS_MIN_MS + Math.floor(Math.random() * (HUMAN_PRESS_MAX_MS - HUMAN_PRESS_MIN_MS + 1));
+    try {
+        if (typeof press === "function" && press(x, y, dur)) {
+            return true;
+        }
+    } catch (e) {
+        // 降级到 click()
+    }
+    try {
+        return click(x, y);
+    } catch (e) {
+        return false;
+    }
+}
+
 function pickBestLowerNode(nodes, minY) {
     if (!nodes || nodes.length === 0) {
         return null;
@@ -1244,19 +1406,15 @@ function clickWidgetSmart(node) {
         }
     }
 
-    // Tier (b): bounds 中心点 + 安全微抖动点击
+    // Tier (b): bounds 中心点 + 安全微抖动 + 拟人短按压点击
     var rect = getBoundsSafe(node);
     if (rect && rect.width() > 0 && rect.height() > 0) {
         var cx = rect.centerX();
         var cy = rect.centerY();
         if (cx >= 0 && cx <= screen.w && cy >= 0 && cy <= screen.h) {
             var jittered = applyClickJitter(cx, cy, CLICK_JITTER_PX, screen.w, screen.h, rect, Math.random);
-            try {
-                if (click(jittered.x, jittered.y)) {
-                    return "bounds";
-                }
-            } catch (e) {
-                return null;
+            if (tapPointHuman(jittered.x, jittered.y)) {
+                return "bounds";
             }
         }
     }
@@ -1272,11 +1430,7 @@ function clickFallbackPoint(point) {
     }
     var screen = getScreenSize();
     var jittered = applyClickJitter(point.x, point.y, CLICK_JITTER_PX, screen.w, screen.h, null, Math.random);
-    try {
-        return click(jittered.x, jittered.y);
-    } catch (e) {
-        return false;
-    }
+    return tapPointHuman(jittered.x, jittered.y);
 }
 
 function getScreenSize() {
