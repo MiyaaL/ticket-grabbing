@@ -100,8 +100,11 @@ const MAX_STATE_STEPS = 400;
 const MAX_PAY_ATTEMPTS = 120;
 // 基于真实墙钟毫秒计时（不再用易漂移的轮询次数）：
 // - 明确位于票星球未开抢倒计时页（看到「抢票准备/开售时间」）时最长持续等待 10 分钟，绝不提前退出
+// - 位于「抢票提醒/缺货登记/已售罄」页守回流时最长持续守候 30 分钟，绝不在 60 秒提前退出
 // - 停留在非票星球或空白过渡页时最长等待 60 秒
 const PRE_OPEN_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const SOLD_OUT_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
+const SOLD_OUT_POLL_MS = 120;
 const IDLE_TIMEOUT_MS = 60 * 1000;
 const CAPTCHA_WAIT_TIMEOUT_MS = 60000;
 const CAPTCHA_POLL_MS = 250;
@@ -164,7 +167,7 @@ const NEGATIVE_CONTEXT_KEYWORDS = ["不支持", "不可", "暂未", "已结束",
 // State 7: 详情页未开抢/倒计时标识
 const PRE_OPEN_BUTTON_LABELS = ["抢票准备", "即将开售", "即将开抢", "暂未开售", "预约抢票", "已预约", "添加提醒", "已提醒"];
 const PRE_OPEN_TIME_REGEX = /^\s*(\d{1,2})[.\-月](\d{1,2})日?\s+(\d{1,2}:\d{2})\s*(开售|开抢)\s*$/;
-const SOLD_OUT_BUTTON_LABELS = ["缺货登记", "已售罄", "暂无余票", "已下架", "已结束"];
+const SOLD_OUT_BUTTON_LABELS = ["抢票提醒", "已设提醒", "开票提醒", "缺货登记", "已售罄", "暂无余票", "缺货中", "已下架", "已结束"];
 const CONFIG_STORAGE_NAME = "pxq_go_config_v1";
 // 多票档优先级顺延阈值：当前票档连续点击「下一步」达到此次数仍未进订单页时，自动顺延尝试下一志愿票档（约 450ms）
 const SKU_NEXT_RETRIES_BEFORE_FALLBACK = 7;
@@ -194,6 +197,21 @@ function main() {
     var screen = getScreenSize();
 
     try {
+        // 0. 悬浮窗权限前置检查：避免刚重装 AutoX.js 未开悬浮窗时弹向导直接报 Bad window token 闪退
+        if (enableInteractiveConfig && typeof android !== "undefined" && android && android.provider && android.provider.Settings &&
+            typeof android.provider.Settings.canDrawOverlays === "function") {
+            try {
+                if (!android.provider.Settings.canDrawOverlays(context)) {
+                    if (typeof toastLog === "function") {
+                        toastLog("请先在系统设置中给 AutoX.js 开启「悬浮窗」和「后台弹出界面」权限后再运行！");
+                    }
+                    return;
+                }
+            } catch (oe) {
+                // ignore
+            }
+        }
+
         // 1. 先完成手机端交互式配置（在打开悬浮控制台前弹窗，避免悬浮窗遮挡选项）
         var runtimeCfg = resolveRuntimeConfig();
         if (!runtimeCfg) {
@@ -1048,6 +1066,7 @@ function runBookingStateMachine(fallbackPoints) {
     var lastWasPreOpen = false;
     var idleStartedAt = 0;
     var preOpenStartedAt = 0;
+    var soldOutStartedAt = 0;
     var lastIdleLogAt = 0;
     var cachedScreen = getScreenSize();
 
@@ -1104,6 +1123,7 @@ function runBookingStateMachine(fallbackPoints) {
         if (detected.state !== STATE_IDLE) {
             idleStartedAt = 0;
             preOpenStartedAt = 0;
+            soldOutStartedAt = 0;
         }
 
         // ---------- State 0: 支付/收银台（最高优先级，立即停手响铃）----------
@@ -1419,6 +1439,7 @@ function runBookingStateMachine(fallbackPoints) {
         if (detected.isPreOpen) {
             lastWasPreOpen = true;
             idleStartedAt = 0;
+            soldOutStartedAt = 0;
             if (!preOpenStartedAt) {
                 preOpenStartedAt = nowIdle;
             }
@@ -1438,6 +1459,29 @@ function runBookingStateMachine(fallbackPoints) {
             continue;
         }
 
+        if (detected.isSoldOut) {
+            idleStartedAt = 0;
+            preOpenStartedAt = 0;
+            if (!soldOutStartedAt) {
+                soldOutStartedAt = nowIdle;
+                lastIdleLogAt = 0;
+            }
+            if (lastIdleLogAt === 0 || (nowIdle - lastIdleLogAt >= 15000)) {
+                lastIdleLogAt = nowIdle;
+                var soSec = Math.floor((nowIdle - soldOutStartedAt) / 1000);
+                console.log("当前页面为「" + (detected.soldOutLabel || "抢票提醒/售罄") +
+                    "」状态，持续盯回流中...（已守候 " + soSec + " 秒 / " + Math.round(SOLD_OUT_WAIT_TIMEOUT_MS / 60000) +
+                    " 分钟；刷新页面一旦出现「立即预订」会立刻自动开抢）");
+            }
+            if (nowIdle - soldOutStartedAt >= SOLD_OUT_WAIT_TIMEOUT_MS) {
+                console.warn("在缺货/抢票提醒页守候回流超过 " + Math.round(SOLD_OUT_WAIT_TIMEOUT_MS / 60000) + " 分钟，已安全停止！");
+                return "soldout_wait_timeout";
+            }
+            sleep(SOLD_OUT_POLL_MS);
+            continue;
+        }
+
+        soldOutStartedAt = 0;
         if (!idleStartedAt) {
             idleStartedAt = nowIdle;
         }
@@ -1447,8 +1491,6 @@ function runBookingStateMachine(fallbackPoints) {
             if (!snapshot.hasPxqNodes && detected.pkg !== PXQ_PACKAGE_NAME) {
                 console.log("等待切回票星球前台... 当前包名：" + (detected.pkg || "未知") +
                     "（已等待 " + idleSec + "/" + Math.round(IDLE_TIMEOUT_MS / 1000) + " 秒）");
-            } else if (detected.isSoldOut) {
-                console.log("当前页面显示售罄/缺货状态，持续观察中...（已等待 " + idleSec + "/" + Math.round(IDLE_TIMEOUT_MS / 1000) + " 秒）");
             } else {
                 console.log("等待票星球页面渲染或进入目标演出页...（已等待 " + idleSec + "/" + Math.round(IDLE_TIMEOUT_MS / 1000) + " 秒）");
             }
@@ -1720,7 +1762,8 @@ function detectCurrentState(snapshot) {
         pkg: pkg,
         isPreOpen: preOpenItem !== null,
         preOpenLabel: preOpenItem ? preOpenItem.label : "",
-        isSoldOut: soldOutItem !== null
+        isSoldOut: soldOutItem !== null,
+        soldOutLabel: soldOutItem ? soldOutItem.label : ""
     };
 }
 
