@@ -105,7 +105,8 @@ const MAX_PAY_ATTEMPTS = 120;
 const PRE_OPEN_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 const SOLD_OUT_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 const SOLD_OUT_POLL_MS = 120;
-const SOLD_OUT_REENTER_COOLDOWN_MS = 2500;
+const SOLD_OUT_PULL_REFRESH_MS = 4000;
+const SOLD_OUT_PULL_REFRESH_JITTER_MS = 2000;
 const IDLE_TIMEOUT_MS = 60 * 1000;
 const CAPTCHA_WAIT_TIMEOUT_MS = 60000;
 const CAPTCHA_POLL_MS = 250;
@@ -161,8 +162,8 @@ const SKU_TIER_HEADERS = ["票价", "票档", "选择票价", "选择票档"];
 const UNAVAILABLE_BADGE_KEYWORDS = ["缺货", "售罄", "无票", "暂未开售", "已下架", "已结束", "售完"];
 
 // State 6: 详情页开抢 CTA
-const DETAIL_CTA_LABELS = ["立即预订", "立即购买", "立即购票", "特惠购票", "立即抢购"];
-const DETAIL_CTA_REGEX = /^\s*(立即预订|立即购买|立即购票|特惠购票|立即抢购)([\s\n¥￥(（][\s\S]*)?$/;
+const DETAIL_CTA_LABELS = ["立即预订", "立即购买", "立即购票", "立即抢票", "特惠购票", "立即抢购"];
+const DETAIL_CTA_REGEX = /^\s*(立即预订|立即购买|立即购票|立即抢票|特惠购票|立即抢购)([\s\n¥￥(（][\s\S]*)?$/;
 const NEGATIVE_CONTEXT_KEYWORDS = ["不支持", "不可", "暂未", "已结束", "未开售"];
 
 // State 7: 详情页未开抢/倒计时标识
@@ -1060,7 +1061,8 @@ function runBookingStateMachine(fallbackPoints) {
     var nextRetriesOnCurrentTier = 0;
     var skuScrollAttempts = 0;
     var skuEmptyTierCount = 0;
-    var soldOutBackCooldownUntil = 0;
+    var consecutiveSoldOutBacks = 0;
+    var nextSoldOutRefreshAt = 0;
     var lastObservedQty = 0;
     var stalledQtyPlusCount = 0;
     var qtyAdjustmentDone = false;
@@ -1123,11 +1125,12 @@ function runBookingStateMachine(fallbackPoints) {
 
         var snapshot = capturePxqSnapshot(cachedScreen);
         var detected = detectCurrentState(snapshot);
-        if (detected.state !== STATE_IDLE) {
-            idleStartedAt = 0;
-            preOpenStartedAt = 0;
-            soldOutStartedAt = 0;
-        }
+            if (detected.state !== STATE_IDLE) {
+                idleStartedAt = 0;
+                preOpenStartedAt = 0;
+                soldOutStartedAt = 0;
+                nextSoldOutRefreshAt = 0;
+            }
 
         // ---------- State 0: 支付/收银台（最高优先级，立即停手响铃）----------
         if (detected.state === STATE_PAYMENT) {
@@ -1297,15 +1300,12 @@ function runBookingStateMachine(fallbackPoints) {
             var alreadyHasSelectedTier = isSkuTierAlreadySelected(snapshot, detected.node);
             if (!tierSelected && (!alreadyHasSelectedTier || tierPriority.length > 0)) {
                 var tierCandidate = findBestTierNode(snapshot, tierPriority, detected.node, triedTierLabels);
-                if (!tierCandidate && Object.keys(triedTierLabels).length > 0) {
-                    // 所有顺位都尝试过一轮后清空记录，循环重试以捕捉瞬间回流
-                    triedTierLabels = {};
-                    tierCandidate = findBestTierNode(snapshot, tierPriority, detected.node, triedTierLabels);
-                }
                 if (tierCandidate) {
                     // 若「抢票准备」已自动预选中该目标票档（底部总价与该票档单价一致），跳过重复点击防止反选并提速 200ms+
                     if (alreadyHasSelectedTier && doesSelectedPriceMatchTier(snapshot, tierCandidate.label)) {
                         tierSelected = true;
+                        skuEmptyTierCount = 0;
+                        consecutiveSoldOutBacks = 0;
                         currentTierLabel = tierCandidate.label;
                         nextRetriesOnCurrentTier = 0;
                         console.log("【SKU票档】检测到已自动预选目标票档「" + tierCandidate.label + "」，直接下一步！");
@@ -1319,9 +1319,9 @@ function runBookingStateMachine(fallbackPoints) {
                             var nxt = findSkuNextItem(s);
                             return isSkuTierAlreadySelected(s, nxt ? nxt.node : null);
                         }, 180, FAST_CONFIRM_STEP_MS);
-                        // 若多志愿模式下点击 180ms 后底部仍未激活（该档位已变灰不可选），立刻顺延下一志愿，省去 ~800ms 无效等待！
-                        if (!activated && tierPriority.length > 1) {
-                            console.warn("【票档秒切】「" + tierCandidate.label + "」点击后未激活选中态，立即顺延尝试下一志愿...");
+                        // 若点击 180ms 后底部仍未激活（该档位已售罄/不可选），立刻标记失效并顺延下一志愿或直接退回详情页刷新！
+                        if (!activated) {
+                            console.warn("【票档失效】「" + tierCandidate.label + "」点击后未激活选中态，尝试下一志愿或退回详情页刷新...");
                             triedTierLabels[tierCandidate.label] = true;
                             tierSelected = false;
                             currentTierLabel = "";
@@ -1330,6 +1330,7 @@ function runBookingStateMachine(fallbackPoints) {
                         }
                         tierSelected = true;
                         skuEmptyTierCount = 0;
+                        consecutiveSoldOutBacks = 0;
                         currentTierLabel = tierCandidate.label;
                         nextRetriesOnCurrentTier = 0;
                         qtyAdjustmentDone = false;
@@ -1339,28 +1340,31 @@ function runBookingStateMachine(fallbackPoints) {
                     }
                 } else if (!alreadyHasSelectedTier) {
                     skuEmptyTierCount++;
-                    if (skuEmptyTierCount === 1) {
-                        console.warn("【SKU票档】当前目标票档均缺货/未开售，核验页面中...");
-                    }
-                    if (tierHeader && skuEmptyTierCount >= 4) {
+                    var allTriedExhausted = Object.keys(triedTierLabels).length > 0;
+                    // 一旦确认票价区已展开且无任何可售目标票档（2 轮极速核验约 100ms，或全部志愿均已点过失效），立马退回详情页并立刻复检！
+                    if (tierHeader && (allTriedExhausted || skuEmptyTierCount >= 2)) {
                         skuEmptyTierCount = 0;
+                        consecutiveSoldOutBacks++;
                         sessionSelected = false;
                         tierSelected = false;
                         currentTierLabel = "";
                         triedTierLabels = {};
                         nextRetriesOnCurrentTier = 0;
                         skuScrollAttempts = 0;
-                        soldOutBackCooldownUntil = Date.now() + paceWithJitter(SOLD_OUT_REENTER_COOLDOWN_MS, 600);
-                        console.log("【SKU售罄回退】目标票档均无余票，返回详情页并在约 2.5 秒后刷新重试（防卡死/防高频验证码）...");
+                        console.log("【SKU缺货秒退】目标票档均缺货/不可选，立马退回详情页并立刻检测「立即抢票/预订」状态（第 " + consecutiveSoldOutBacks + " 次）...");
                         try {
                             back();
                         } catch (be) {
                             // ignore
                         }
-                        sleep(350);
+                        // 等待页面离开 SKU 回到详情页（通常 120~250ms），立马进入下一轮检测
+                        waitUntilFast(function () {
+                            var s = capturePxqSnapshot(cachedScreen);
+                            return findSkuNextItem(s) === null;
+                        }, 600, 30);
                         continue;
                     }
-                    sleep(paceWithJitter(CONGESTION_PACE_MS, CONGESTION_JITTER_MS));
+                    sleep(50);
                     continue;
                 }
             }
@@ -1427,12 +1431,12 @@ function runBookingStateMachine(fallbackPoints) {
         // ---------- State 6: 详情页开抢 CTA ----------
         if (detected.state === STATE_DETAIL_CTA) {
             consecutiveIdlePolls = 0;
-            // 若刚因 SKU 全缺货回退到详情页，温和冷却 ~2.5 秒再重进，既能刷新余票又不触发高频图形验证
-            if (soldOutBackCooldownUntil > 0 && Date.now() < soldOutBackCooldownUntil) {
-                sleep(200);
-                continue;
+            // 若刚刚因 SKU 缺货秒退回详情页，第 1~2 次立即重进不等待；连续空转 >=3 次后做短间隔随机停顿防瞬间触发图形验证
+            if (consecutiveSoldOutBacks >= 3) {
+                var breathMs = paceWithJitter(700, 400);
+                console.log("【防风控微顿】连续 " + consecutiveSoldOutBacks + " 次进档无票，等待 " + breathMs + "ms 后继续重进...");
+                sleep(breathMs);
             }
-            soldOutBackCooldownUntil = 0;
             // 每次从详情页重新进 SKU 时重置 SKU 局部状态
             sessionSelected = false;
             tierSelected = false;
@@ -1493,20 +1497,36 @@ function runBookingStateMachine(fallbackPoints) {
         if (detected.isSoldOut) {
             idleStartedAt = 0;
             preOpenStartedAt = 0;
+            consecutiveSoldOutBacks = 0;
             if (!soldOutStartedAt) {
                 soldOutStartedAt = nowIdle;
                 lastIdleLogAt = 0;
+                nextSoldOutRefreshAt = nowIdle + paceWithJitter(SOLD_OUT_PULL_REFRESH_MS, SOLD_OUT_PULL_REFRESH_JITTER_MS);
             }
             if (lastIdleLogAt === 0 || (nowIdle - lastIdleLogAt >= 15000)) {
                 lastIdleLogAt = nowIdle;
                 var soSec = Math.floor((nowIdle - soldOutStartedAt) / 1000);
                 console.log("当前页面为「" + (detected.soldOutLabel || "抢票提醒/售罄") +
-                    "」状态，持续盯回流中...（已守候 " + soSec + " 秒 / " + Math.round(SOLD_OUT_WAIT_TIMEOUT_MS / 60000) +
-                    " 分钟；刷新页面一旦出现「立即预订」会立刻自动开抢）");
+                    "」状态，持续盯回流中（每 4~6 秒自动下拉刷新）...（已守候 " + soSec + " 秒 / " +
+                    Math.round(SOLD_OUT_WAIT_TIMEOUT_MS / 60000) + " 分钟）");
             }
             if (nowIdle - soldOutStartedAt >= SOLD_OUT_WAIT_TIMEOUT_MS) {
                 console.warn("在缺货/抢票提醒页守候回流超过 " + Math.round(SOLD_OUT_WAIT_TIMEOUT_MS / 60000) + " 分钟，已安全停止！");
                 return "soldout_wait_timeout";
+            }
+            // 每 4~6 秒在安全区域（右中可滚动区，避开左上角控制台与顶部站次栏）自动下拉刷新一次
+            if (nextSoldOutRefreshAt > 0 && nowIdle >= nextSoldOutRefreshAt) {
+                nextSoldOutRefreshAt = nowIdle + paceWithJitter(SOLD_OUT_PULL_REFRESH_MS, SOLD_OUT_PULL_REFRESH_JITTER_MS);
+                var rx = Math.round(cachedScreen.w * 0.65);
+                var ry1 = Math.round(cachedScreen.h * 0.45);
+                var ry2 = Math.round(cachedScreen.h * 0.78);
+                try {
+                    swipe(rx, ry1, rx, ry2, 280);
+                } catch (se) {
+                    // ignore
+                }
+                sleep(320);
+                continue;
             }
             sleep(SOLD_OUT_POLL_MS);
             continue;
