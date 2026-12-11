@@ -105,6 +105,7 @@ const MAX_PAY_ATTEMPTS = 120;
 const PRE_OPEN_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 const SOLD_OUT_WAIT_TIMEOUT_MS = 30 * 60 * 1000;
 const SOLD_OUT_POLL_MS = 120;
+const SOLD_OUT_REENTER_COOLDOWN_MS = 2500;
 const IDLE_TIMEOUT_MS = 60 * 1000;
 const CAPTCHA_WAIT_TIMEOUT_MS = 60000;
 const CAPTCHA_POLL_MS = 250;
@@ -1058,6 +1059,8 @@ function runBookingStateMachine(fallbackPoints) {
     var triedTierLabels = {};
     var nextRetriesOnCurrentTier = 0;
     var skuScrollAttempts = 0;
+    var skuEmptyTierCount = 0;
+    var soldOutBackCooldownUntil = 0;
     var lastObservedQty = 0;
     var stalledQtyPlusCount = 0;
     var qtyAdjustmentDone = false;
@@ -1326,6 +1329,7 @@ function runBookingStateMachine(fallbackPoints) {
                             continue;
                         }
                         tierSelected = true;
+                        skuEmptyTierCount = 0;
                         currentTierLabel = tierCandidate.label;
                         nextRetriesOnCurrentTier = 0;
                         qtyAdjustmentDone = false;
@@ -1334,9 +1338,29 @@ function runBookingStateMachine(fallbackPoints) {
                         continue;
                     }
                 } else if (!alreadyHasSelectedTier) {
-                    console.warn("【SKU票档】未找到可售目标票档（可能已售罄或未展开），短暂重试中...");
+                    skuEmptyTierCount++;
+                    if (skuEmptyTierCount === 1) {
+                        console.warn("【SKU票档】当前目标票档均缺货/未开售，核验页面中...");
+                    }
+                    if (tierHeader && skuEmptyTierCount >= 4) {
+                        skuEmptyTierCount = 0;
+                        sessionSelected = false;
+                        tierSelected = false;
+                        currentTierLabel = "";
+                        triedTierLabels = {};
+                        nextRetriesOnCurrentTier = 0;
+                        skuScrollAttempts = 0;
+                        soldOutBackCooldownUntil = Date.now() + paceWithJitter(SOLD_OUT_REENTER_COOLDOWN_MS, 600);
+                        console.log("【SKU售罄回退】目标票档均无余票，返回详情页并在约 2.5 秒后刷新重试（防卡死/防高频验证码）...");
+                        try {
+                            back();
+                        } catch (be) {
+                            // ignore
+                        }
+                        sleep(350);
+                        continue;
+                    }
                     sleep(paceWithJitter(CONGESTION_PACE_MS, CONGESTION_JITTER_MS));
-                    stateSteps++;
                     continue;
                 }
             }
@@ -1403,6 +1427,12 @@ function runBookingStateMachine(fallbackPoints) {
         // ---------- State 6: 详情页开抢 CTA ----------
         if (detected.state === STATE_DETAIL_CTA) {
             consecutiveIdlePolls = 0;
+            // 若刚因 SKU 全缺货回退到详情页，温和冷却 ~2.5 秒再重进，既能刷新余票又不触发高频图形验证
+            if (soldOutBackCooldownUntil > 0 && Date.now() < soldOutBackCooldownUntil) {
+                sleep(200);
+                continue;
+            }
+            soldOutBackCooldownUntil = 0;
             // 每次从详情页重新进 SKU 时重置 SKU 局部状态
             sessionSelected = false;
             tierSelected = false;
@@ -1410,6 +1440,7 @@ function runBookingStateMachine(fallbackPoints) {
             triedTierLabels = {};
             nextRetriesOnCurrentTier = 0;
             skuScrollAttempts = 0;
+            skuEmptyTierCount = 0;
             qtyAdjustmentDone = false;
             lastObservedQty = 0;
             stalledQtyPlusCount = 0;
