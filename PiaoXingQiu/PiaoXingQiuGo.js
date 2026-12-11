@@ -159,7 +159,7 @@ const VIEWER_REQUIRED_REGEX = /^\/(\d+)位/;
 const SKU_NEXT_LABELS = ["下一步", "确定", "确认选票"];
 const SKU_SESSION_HEADERS = ["场次", "选择场次"];
 const SKU_TIER_HEADERS = ["票价", "票档", "选择票价", "选择票档"];
-const UNAVAILABLE_BADGE_KEYWORDS = ["缺货", "售罄", "无票", "暂未开售", "已下架", "已结束", "售完"];
+const UNAVAILABLE_BADGE_KEYWORDS = ["缺票", "缺货", "售罄", "无票", "暂未开售", "已下架", "已结束", "售完"];
 
 // State 6: 详情页开抢 CTA
 const DETAIL_CTA_LABELS = ["立即预订", "立即购买", "立即购票", "立即抢票", "特惠购票", "立即抢购"];
@@ -169,7 +169,7 @@ const NEGATIVE_CONTEXT_KEYWORDS = ["不支持", "不可", "暂未", "已结束",
 // State 7: 详情页未开抢/倒计时标识
 const PRE_OPEN_BUTTON_LABELS = ["抢票准备", "即将开售", "即将开抢", "暂未开售", "预约抢票", "已预约", "添加提醒", "已提醒"];
 const PRE_OPEN_TIME_REGEX = /^\s*(\d{1,2})[.\-月](\d{1,2})日?\s+(\d{1,2}:\d{2})\s*(开售|开抢)\s*$/;
-const SOLD_OUT_BUTTON_LABELS = ["抢票提醒", "已设提醒", "开票提醒", "缺货登记", "已售罄", "暂无余票", "缺货中", "已下架", "已结束"];
+const SOLD_OUT_BUTTON_LABELS = ["抢票提醒", "已设提醒", "开票提醒", "缺票登记", "提交缺票登记", "已提交缺票登记", "缺货登记", "已售罄", "暂无余票", "缺货中", "已下架", "已结束"];
 const CONFIG_STORAGE_NAME = "pxq_go_config_v1";
 // 多票档优先级顺延阈值：当前票档连续点击「下一步」达到此次数仍未进订单页时，自动顺延尝试下一志愿票档（约 450ms）
 const SKU_NEXT_RETRIES_BEFORE_FALLBACK = 7;
@@ -1297,7 +1297,12 @@ function runBookingStateMachine(fallbackPoints) {
             }
 
             // 5c. 判断是否已有票档被选中（票星球选中票档后底部会出现「数量」/「明细」且「下一步」缩至右侧）
-            var alreadyHasSelectedTier = isSkuTierAlreadySelected(snapshot, detected.node);
+            // 注意：若底部按钮是「已提交缺票登记 / 提交缺票登记 / 缺票登记」(isSoldOutSelection=true)，说明当前选中的是缺票档位，绝不能当成已选可售档位！
+            var isSoldOutSelection = Boolean(detected.isSoldOutSelection);
+            if (isSoldOutSelection) {
+                tierSelected = false;
+            }
+            var alreadyHasSelectedTier = isSoldOutSelection ? false : isSkuTierAlreadySelected(snapshot, detected.node);
             if (!tierSelected && (!alreadyHasSelectedTier || tierPriority.length > 0)) {
                 var tierCandidate = findBestTierNode(snapshot, tierPriority, detected.node, triedTierLabels);
                 if (tierCandidate) {
@@ -1341,8 +1346,8 @@ function runBookingStateMachine(fallbackPoints) {
                 } else if (!alreadyHasSelectedTier) {
                     skuEmptyTierCount++;
                     var allTriedExhausted = Object.keys(triedTierLabels).length > 0;
-                    // 一旦确认票价区已展开且无任何可售目标票档（2 轮极速核验约 100ms，或全部志愿均已点过失效），立马退回详情页并立刻复检！
-                    if (tierHeader && (allTriedExhausted || skuEmptyTierCount >= 2)) {
+                    // 一旦确认票价区已展开且无任何可售目标票档（底部已是缺票登记时立刻秒退；否则 2 轮极速核验约 100ms 后立马退回详情页复检！）
+                    if (tierHeader && (isSoldOutSelection || allTriedExhausted || skuEmptyTierCount >= 2)) {
                         skuEmptyTierCount = 0;
                         consecutiveSoldOutBacks++;
                         sessionSelected = false;
@@ -1351,22 +1356,28 @@ function runBookingStateMachine(fallbackPoints) {
                         triedTierLabels = {};
                         nextRetriesOnCurrentTier = 0;
                         skuScrollAttempts = 0;
-                        console.log("【SKU缺货秒退】目标票档均缺货/不可选，立马退回详情页并立刻检测「立即抢票/预订」状态（第 " + consecutiveSoldOutBacks + " 次）...");
+                        console.log("【SKU缺票秒退】目标票档均缺票/不可选（底部：" + (detected.label || "缺票登记") +
+                            "），立马退回详情页并立刻复检「立即抢票/预订」状态（第 " + consecutiveSoldOutBacks + " 次）...");
                         try {
                             back();
                         } catch (be) {
                             // ignore
                         }
-                        // 等待页面离开 SKU 回到详情页（通常 120~250ms），立马进入下一轮检测
+                        // 等待页面离开 SKU 票档页回到详情页（票价标题消失即视为已退回，通常 120~250ms），立马进入下一轮检测
                         waitUntilFast(function () {
                             var s = capturePxqSnapshot(cachedScreen);
-                            return findSkuNextItem(s) === null;
-                        }, 600, 30);
+                            return findFirstMatchingNode(s, SKU_TIER_HEADERS, true) === null;
+                        }, 650, 30);
                         continue;
                     }
                     sleep(50);
                     continue;
                 }
+            }
+            // 安全护栏：底部为缺票登记态时绝不能走到下方点「下一步」
+            if (isSoldOutSelection || !detected.node) {
+                sleep(40);
+                continue;
             }
 
             // 5d. 如需要购买多张（ticketCount > 1），自动读取当前数量并点加号（遇限购/余票不足防死循环上限）
@@ -1786,17 +1797,34 @@ function detectCurrentState(snapshot) {
         };
     }
 
-    // Priority 5: SKU 场次/票档页（只要底部已是「下一步/确定」而非「抢票准备」，即刻放行，不被其他场次倒计时横幅阻挡）
+    // Priority 5: SKU 场次/票档页
+    // 5a: 正常在售 SKU（底部是「下一步/确定」）
     if (skuNextItem) {
         return {
             state: STATE_SKU_SELECT,
             node: skuNextItem.node,
             label: skuNextItem.label,
+            isSoldOutSelection: false,
+            pkg: pkg
+        };
+    }
+    // 5b: 缺票登记态 SKU（例如当前默认选中的 680元 缺票，底部变成「缺票登记/提交缺票登记/已提交缺票登记」）：
+    //     必须仍进 STATE_SKU_SELECT——如果其他志愿票档有票就秒切有票档位，如果全部缺票则立马 back() 退回详情页复检！
+    var soldOutItem = findLowerExactItem(snapshot, SOLD_OUT_BUTTON_LABELS, Math.round(screen.h * 0.78));
+    if (soldOutItem && !preOpenItem && (
+        findFirstMatchingNode(snapshot, SKU_TIER_HEADERS, true) !== null ||
+        findFirstMatchingNode(snapshot, SKU_SESSION_HEADERS, true) !== null
+    )) {
+        return {
+            state: STATE_SKU_SELECT,
+            node: null,
+            label: soldOutItem.label,
+            isSoldOutSelection: true,
             pkg: pkg
         };
     }
 
-    // Priority 6: 演出详情页开抢 CTA（只要底部主按钮已翻转为「立即预订/立即购买」，即刻放行，不被残余倒计时/提醒文案阻挡）
+    // Priority 6: 演出详情页开抢 CTA（只要底部主按钮已翻转为「立即预订/立即购买/立即抢票」，即刻放行，不被残余倒计时/提醒文案阻挡）
     if (detailCtaItem) {
         return {
             state: STATE_DETAIL_CTA,
@@ -1807,7 +1835,6 @@ function detectCurrentState(snapshot) {
     }
 
     // Priority 7: 未开抢/等待/售罄态
-    var soldOutItem = findLowerExactItem(snapshot, SOLD_OUT_BUTTON_LABELS, Math.round(screen.h * 0.78));
     return {
         state: STATE_IDLE,
         pkg: pkg,
