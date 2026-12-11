@@ -315,6 +315,55 @@ function buildDefaultConfig() {
     };
 }
 
+function stripCardStatusBadges(rawLabel) {
+    if (rawLabel == null) {
+        return "";
+    }
+    var badgeLines = [
+        "缺票登记", "已提交缺票登记", "提交缺票登记", "缺货登记", "缺货中", "缺货", "缺票",
+        "已售罄", "售罄", "无票", "售完", "暂未开售", "即将抢票", "即将开售",
+        "预订中", "预售中", "已下架", "已结束"
+    ];
+    var lines = String(rawLabel).split(/[\r\n]+/);
+    var kept = [];
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (!line) {
+            continue;
+        }
+        var isBadge = false;
+        for (var b = 0; b < badgeLines.length; b++) {
+            if (line === badgeLines[b]) {
+                isBadge = true;
+                break;
+            }
+        }
+        if (!isBadge) {
+            kept.push(line);
+        }
+    }
+    var cleaned = kept.join(" ").trim();
+    for (var k = 0; k < badgeLines.length; k++) {
+        var suffix = badgeLines[k];
+        if (cleaned.length > suffix.length && cleaned.indexOf(suffix, cleaned.length - suffix.length) !== -1) {
+            cleaned = cleaned.slice(0, cleaned.length - suffix.length).trim();
+        }
+    }
+    return cleaned || String(rawLabel).trim();
+}
+
+function sanitizePriorityCsv(csv) {
+    var parts = splitNonEmpty(csv);
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+        var cleaned = stripCardStatusBadges(parts[i]);
+        if (cleaned && out.indexOf(cleaned) === -1) {
+            out.push(cleaned);
+        }
+    }
+    return out.join(",");
+}
+
 function loadSavedConfig() {
     try {
         if (typeof storages === "undefined" || !storages || typeof storages.create !== "function") {
@@ -327,6 +376,12 @@ function loadSavedConfig() {
         }
         var parsed = JSON.parse(String(raw));
         if (parsed && typeof parsed === "object") {
+            if (typeof parsed.sessions === "string") {
+                parsed.sessions = sanitizePriorityCsv(parsed.sessions);
+            }
+            if (typeof parsed.tiers === "string") {
+                parsed.tiers = sanitizePriorityCsv(parsed.tiers);
+            }
             return parsed;
         }
     } catch (e) {
@@ -635,10 +690,10 @@ function applyRuntimeConfig(cfg) {
         return;
     }
     if (typeof cfg.sessions === "string") {
-        targetSessions = cfg.sessions;
+        targetSessions = sanitizePriorityCsv(cfg.sessions);
     }
     if (typeof cfg.tiers === "string") {
-        targetTiers = cfg.tiers;
+        targetTiers = sanitizePriorityCsv(cfg.tiers);
     }
     if (cfg.count != null) {
         var n = parseInt(cfg.count, 10);
@@ -691,7 +746,7 @@ function extractOptionsFromSkuSnapshot(snapshot) {
         }
     }
 
-    // 3. 提取全部场次（包含是否暂未开售/缺货状态，方便用户在手机里清楚辨认）
+    // 3. 提取全部场次（剥离角标状态词，同时保留是否暂未开售/缺票状态供菜单展示）
     var sessionHeader = findFirstMatchingNode(snapshot, SKU_SESSION_HEADERS, true);
     var tierHeader = findFirstMatchingNode(snapshot, SKU_TIER_HEADERS, true);
     if (sessionHeader) {
@@ -703,18 +758,19 @@ function extractOptionsFromSkuSnapshot(snapshot) {
             if (!si.clickable || !si.label || si.cy < sMinY || si.cy > sMaxY) {
                 continue;
             }
-            if (si.w < 120 || si.h < 60 || si.h > 360 || seenSess[si.label]) {
+            var cleanSessLabel = stripCardStatusBadges(si.label);
+            if (!cleanSessLabel || si.w < 120 || si.h < 60 || si.h > 360 || seenSess[cleanSessLabel]) {
                 continue;
             }
-            seenSess[si.label] = true;
+            seenSess[cleanSessLabel] = true;
             result.sessions.push({
-                label: si.label,
+                label: cleanSessLabel,
                 unavailable: isCardUnavailable(snapshot, si)
             });
         }
     }
 
-    // 4. 提取全部票档
+    // 4. 提取全部票档（自动剥离合并在同一节点内的「缺票登记 / 售罄」等角标行，避免开售有票时匹配不上！）
     if (tierHeader) {
         var qtyHeader = findFirstMatchingNode(snapshot, ["数量"], true);
         var tMinY = tierHeader.bounds.bottom - 5;
@@ -728,12 +784,13 @@ function extractOptionsFromSkuSnapshot(snapshot) {
             if (ti.w < 100 || ti.h < 60 || ti.h > 360 || ti.label === "明细" || ti.label === "下一步" || ti.label === "抢票准备") {
                 continue;
             }
-            if (seenTier[ti.label]) {
+            var cleanTierLabel = stripCardStatusBadges(ti.label);
+            if (!cleanTierLabel || seenTier[cleanTierLabel]) {
                 continue;
             }
-            seenTier[ti.label] = true;
+            seenTier[cleanTierLabel] = true;
             result.tiers.push({
-                label: ti.label,
+                label: cleanTierLabel,
                 unavailable: isCardUnavailable(snapshot, ti)
             });
         }
